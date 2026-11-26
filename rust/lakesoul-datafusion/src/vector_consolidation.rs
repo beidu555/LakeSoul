@@ -492,6 +492,7 @@ pub async fn consolidate_claimed_vector_runs(
                         .saturating_sub(consumed_keys as usize),
                     max_mutation_bytes: budget.run.max_mutation_bytes,
                 };
+                let compact_started = Instant::now();
                 let compacted = match compact_encoded_run(
                     &source,
                     &output,
@@ -511,6 +512,18 @@ pub async fn consolidate_claimed_vector_runs(
                     }
                     Err(error) => return Err(error.into()),
                 };
+                if std::env::var_os("LAKESOUL_VECTOR_WORKER_TRACE").is_some()
+                    || std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some()
+                {
+                    println!(
+                        "VECTOR_CONSOLIDATION_MERGE prefix={} runs={} in_bytes={} out_bytes={} merge_ms={}",
+                        prefix,
+                        run_entries.len(),
+                        compacted.stats.bytes_before,
+                        compacted.stats.bytes_after,
+                        compact_started.elapsed().as_millis(),
+                    );
+                }
                 consumed_input = consumed_input
                     .checked_add(input_bytes)
                     .ok_or_else(|| report!("selected vector run byte sum overflow"))?;
