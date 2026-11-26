@@ -233,13 +233,16 @@ async fn commit_vector_build_inner(
                     segment.data_files.clear();
                 }
             }
+            let phase = std::time::Instant::now();
             let (head, records) = if upserted_keys.is_empty() {
                 (current.mutation_head.clone(), current.mutation_records)
             } else {
                 write_mutation(store, index_prefix, current, revision, &upserted_keys)
                     .await?
             };
-            match commit_catalog(
+            let mutation_ms = phase.elapsed().as_millis();
+            let commit_phase = std::time::Instant::now();
+            let published = match commit_catalog(
                 catalog,
                 index_prefix,
                 header,
@@ -261,7 +264,16 @@ async fn commit_vector_build_inner(
                 Err(error) => Err(report!(
                     "failed to commit vector index at '{index_prefix}': {error}"
                 )),
+            };
+            if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some() {
+                println!(
+                    "VECTOR_PUBLISH_PHASE mutation_ms={mutation_ms} commit_ms={} keys={} segments={}",
+                    commit_phase.elapsed().as_millis(),
+                    upserted_keys.len(),
+                    segments.len(),
+                );
             }
+            published
         }
     }
 }
