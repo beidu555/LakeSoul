@@ -661,13 +661,14 @@ async fn four_shards_cross_call_pages_complete_and_reclaim_each_candidate() {
 //    including real deleted-object and deleted-byte accounting.
 // ---------------------------------------------------------------------------
 
-// KNOWN DEFECT (round 47): the automatic pass reaches the shard and retires the
-// candidates, but its delete stage fails for every object
-// (`objects_retired=2, objects_deleted=0, objects_failed=2`) while the manual
-// `sweep_vector_index_pages` deletes the same fixture. Keeping the test ignored
-// documents the gap without leaving the suite red; re-enable it when the
-// automatic delete path is fixed (see PERF-FINDINGS §33).
-#[ignore = "automatic GC delete stage fails with objects_failed=2; see PERF-FINDINGS section 33"]
+// FIXTURE GAP (round 48, corrected): the automatic delete path is strict by
+// design - it requires the payload to be at least four bytes, to start with the
+// SEG2 magic and to match the catalog's immutable `file_size` exactly. The
+// shared fixture publishes `file_size: 3` with opaque payloads, so the strict
+// checks reject both objects (`objects_retired=2, objects_failed=2`) while the
+// older manual sweep, which has no payload check, deletes them. Publishes here
+// must carry `file_size` equal to a `SEG2...` payload before this can pass.
+#[ignore = "fixture publishes file_size 3 with opaque payloads; needs a sized SEG2 publish helper"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn automatic_gc_reclaims_retired_objects_and_bytes() {
     let client = Arc::new(MetaDataClient::from_env().await.expect("metadata client"));
