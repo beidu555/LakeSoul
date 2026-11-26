@@ -627,6 +627,16 @@ pub async fn run_vector_maintenance_worker(
         table_id: config.table_id.clone(),
         ..Default::default()
     };
+    // Automatic expired-object reclamation state. It is deliberately separate
+    // from the maintenance queue: the pass runs at its own cadence and never
+    // records queue progress, so it cannot influence the last-ACK drain.
+    let mut automatic_gc_cursor = crate::vector_gc::VectorGcCursor {
+        table_id: config.table_id.clone(),
+        ..Default::default()
+    };
+    let automatic_gc_policy =
+        crate::vector_gc::automatic::AutomaticVectorGcConfig::default();
+    let mut last_automatic_gc: Option<Instant> = None;
     let mut consecutive_ready_polls = 0;
     loop {
         if shutdown.as_ref().is_some_and(|receiver| *receiver.borrow()) {
@@ -687,6 +697,40 @@ pub async fn run_vector_maintenance_worker(
                 Err(error) => warn!(
                     "vector garbage sweep failed; preserving cursor for retry: {error}"
                 ),
+            }
+        }
+        if config.vector_gc_auto
+            && !shutdown.as_ref().is_some_and(|receiver| *receiver.borrow())
+            && last_automatic_gc
+                .map(|last: Instant| last.elapsed() >= automatic_gc_policy.interval)
+                .unwrap_or(true)
+        {
+            last_automatic_gc = Some(Instant::now());
+            let table_id = config.table_id.clone().unwrap_or_default();
+            match crate::vector_gc::automatic::automatic_vector_gc_once(
+                Arc::clone(&client),
+                &table_id,
+                &options,
+                &mut automatic_gc_cursor,
+                &automatic_gc_policy,
+            )
+            .await
+            {
+                Ok(report) => {
+                    if std::env::var_os("LAKESOUL_VECTOR_WORKER_TRACE").is_some() {
+                        println!(
+                            "VECTOR_GC_AUTO passes={} shards={} deferred_shards={} objects_retired={} objects_deleted={} bytes_deleted={} failed={}",
+                            report.passes,
+                            report.shards_visited,
+                            report.shards_deferred,
+                            report.objects_retired,
+                            report.objects_deleted,
+                            report.bytes_deleted,
+                            report.objects_failed,
+                        );
+                    }
+                }
+                Err(error) => warn!("automatic vector-object GC pass failed: {error}"),
             }
         }
         let next_wake =

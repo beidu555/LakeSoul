@@ -19,7 +19,7 @@ use crate::vector_index::parse_vector_index_from_table_properties;
 use crate::vector_maintenance::balanced_policy_enabled;
 
 #[path = "vector_gc/automatic.rs"]
-mod automatic;
+pub(crate) mod automatic;
 pub use automatic::{
     AutomaticVectorGcConfig, AutomaticVectorGcReport, automatic_vector_gc_once,
     run_automatic_vector_gc,
