@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -20,7 +21,7 @@ import pyarrow.dataset as ds
 from lakesoul._lib._utils import _schema_from_metadata_str
 from lakesoul._write import normalize_write_data, validate_write_schema
 from lakesoul.exceptions import AlreadyExistsError
-from lakesoul.io import IOConfig, Writer, WriteResult, merge_blob_option
+from lakesoul.io import FileInfo, IOConfig, Writer, WriteResult, merge_blob_option
 from lakesoul.metadata import (
     NativeMetadataClient,
     PostgresMetadataConfig,
@@ -35,6 +36,8 @@ from .vacuum import maybe_vacuum_after_commit
 
 if TYPE_CHECKING:
     from lakesoul._lib.vector import VectorIndexConfig
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_SCAN_BATCH_SIZE: int = 2**10
 #: Reserved output column carrying the per-row BM25 score when the scan
@@ -1569,6 +1572,13 @@ class LakeSoulTable:
         auto_build_vector_index: bool = True,
         auto_build_index: bool | None = None,
     ) -> WriteResult:
+        """Write Arrow data and publish its files.
+
+        Automatic vector index maintenance runs after the data commit. The
+        vector hook logs failures so any remaining index hooks can run. Set the
+        ``vector_index_maintenance`` table property to ``"deferred"`` to
+        defer the automatic vector update.
+        """
         # ``auto_build_index`` is the generic spelling; the vector-named
         # parameter is kept working for existing callers.
         auto_build = (
@@ -1630,29 +1640,45 @@ class LakeSoulTable:
         return result
 
     def _auto_build_after_write(self, result: WriteResult) -> None:
-        """Build/update configured indexes for a freshly written ``result``.
-
-        Only files that physically contain an indexed column contribute to
-        that column's incremental delta update. Sparse writes that omit it
-        leave the existing index untouched. Raises on any shard failure.
-        """
+        """Update configured indexes for an already committed write."""
         file_infos = list(result.files)
         if not file_infos:
             return
-        for kind in _index.configured_index_kinds(self.properties):
-            if _index.find_index_kind_spec(kind) is None:
+        properties = self.properties
+        for kind in _index.configured_index_kinds(properties):
+            if kind != "vector":
+                self._auto_build_index_kind(kind, file_infos)
                 continue
-            for config in _index.table_index_configs(self, kind):
-                column = config["column"]
-                column_files = [
-                    file_info
-                    for file_info in file_infos
-                    if column in file_info.existing_columns
-                ]
-                if column_files:
-                    _index.incremental_build_index(
-                        kind, table=self, file_infos=column_files, column=column
-                    )
+            mode = properties.get("vector_index_maintenance")
+            if isinstance(mode, str) and mode.lower() == "deferred":
+                continue
+            try:
+                self._auto_build_index_kind(kind, file_infos)
+            except Exception as error:
+                # This stage is optional. The native write has already succeeded.
+                _LOG.warning(
+                    "Data committed for %s.%s but automatic vector index "
+                    "maintenance failed (%s)",
+                    self.namespace,
+                    self.name,
+                    type(error).__name__,
+                )
+
+    def _auto_build_index_kind(self, kind: str, file_infos: list[FileInfo]) -> None:
+        if _index.find_index_kind_spec(kind) is None:
+            return
+        for config in _index.table_index_configs(self, kind):
+            column = config["column"]
+            # Sparse writes contribute only columns present in their files.
+            column_files = [
+                file_info
+                for file_info in file_infos
+                if column in file_info.existing_columns
+            ]
+            if column_files:
+                _index.incremental_build_index(
+                    kind, table=self, file_infos=column_files, column=column
+                )
 
     def write_ray(
         self,

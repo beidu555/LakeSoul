@@ -12,8 +12,9 @@ use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
 
 use crc32fast::Hasher;
+use object_store::buffered::BufWriter;
 use object_store::path::Path as StorePath;
-use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
+use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt};
 
 use crate::rabitq::key::IndexKey;
 use crate::rabitq::{Metric, RabitqError, RotatorType};
@@ -446,12 +447,6 @@ pub async fn write_segment(
     seg: &ClusterSegmentData,
     version: u32,
 ) -> Result<u64, RabitqError> {
-    let upload = istore
-        .store
-        .put_multipart(&istore.full_path(key))
-        .await
-        .map_err(os_err)?;
-    let mut w = WriteMultipart::new(upload);
     let mut h = Hasher::new();
     let mut b = Vec::new();
 
@@ -516,9 +511,35 @@ pub async fn write_segment(
     wle!(b, h.finalize(), u32);
 
     let file_size = b.len() as u64;
-    w.write(&b);
-    w.finish().await.map_err(os_err)?;
-    Ok(file_size)
+    const BUFFER_BYTES: usize = 8 * 1024 * 1024;
+    let path = istore.full_path(key);
+    if b.len() < BUFFER_BYTES {
+        let mut writer =
+            BufWriter::with_capacity(Arc::clone(&istore.store), path, BUFFER_BYTES)
+                .with_max_concurrency(1);
+        writer.put(b.into()).await.map_err(os_err)?;
+        // flush() alone does not publish BufWriter's small-object buffer.
+        tokio::io::AsyncWriteExt::shutdown(&mut writer).await?;
+        return Ok(file_size);
+    }
+
+    let mut upload = istore.store.put_multipart(&path).await.map_err(os_err)?;
+    for mut bytes in object_store::PutPayload::from(b) {
+        while !bytes.is_empty() {
+            let part = bytes.split_to(bytes.len().min(BUFFER_BYTES));
+            if let Err(error) = upload.put_part(part.into()).await {
+                let _ = upload.abort().await;
+                return Err(os_err(error));
+            }
+        }
+    }
+    match upload.complete().await {
+        Ok(_) => Ok(file_size),
+        Err(error) => {
+            let _ = upload.abort().await;
+            Err(os_err(error))
+        }
+    }
 }
 
 /// Unique, immutable segment filename.
@@ -546,4 +567,272 @@ pub fn group_by_cluster(segments: &[SegmentEntry]) -> SegmentMap {
             .push(segment.clone());
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn injected_error() -> object_store::Error {
+        object_store::Error::Generic {
+            store: "segment upload test",
+            source: std::io::Error::other("injected upload failure").into(),
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct WriteProbe {
+        inner: InMemory,
+        failure: &'static str,
+        puts: AtomicUsize,
+        uploads: AtomicUsize,
+        active_parts: Arc<AtomicUsize>,
+        peak_parts: Arc<AtomicUsize>,
+        aborts: Arc<AtomicUsize>,
+    }
+
+    impl std::fmt::Display for WriteProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("segment write probe")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for WriteProbe {
+        async fn put_opts(
+            &self,
+            path: &StorePath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            if self.failure == "put" {
+                return Err(injected_error());
+            }
+            self.inner.put_opts(path, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &StorePath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.uploads.fetch_add(1, Ordering::SeqCst);
+            if self.failure == "start" {
+                return Err(injected_error());
+            }
+            Ok(Box::new(UploadProbe {
+                inner: self.inner.put_multipart_opts(path, opts).await?,
+                failure: self.failure,
+                active: Arc::clone(&self.active_parts),
+                peak: Arc::clone(&self.peak_parts),
+                aborts: Arc::clone(&self.aborts),
+            }))
+        }
+
+        async fn get_opts(
+            &self,
+            path: &StorePath,
+            opts: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.inner.get_opts(path, opts).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, object_store::Result<StorePath>>,
+        ) -> BoxStream<'static, object_store::Result<StorePath>> {
+            self.inner.delete_stream(paths)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct UploadProbe {
+        inner: Box<dyn MultipartUpload>,
+        failure: &'static str,
+        active: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+        aborts: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl MultipartUpload for UploadProbe {
+        fn put_part(&mut self, payload: PutPayload) -> UploadPart {
+            let future = self.inner.put_part(payload);
+            let active = Arc::clone(&self.active);
+            let peak = Arc::clone(&self.peak);
+            let fail = self.failure == "part";
+            Box::pin(async move {
+                let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(count, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                let result = if fail {
+                    Err(injected_error())
+                } else {
+                    future.await
+                };
+                active.fetch_sub(1, Ordering::SeqCst);
+                result
+            })
+        }
+
+        async fn complete(&mut self) -> object_store::Result<PutResult> {
+            if self.failure == "complete" {
+                return Err(injected_error());
+            }
+            self.inner.complete().await
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.aborts.fetch_add(1, Ordering::SeqCst);
+            self.inner.abort().await
+        }
+    }
+
+    fn segment(batch_bytes: usize) -> ClusterSegmentData {
+        ClusterSegmentData::from_cluster_data(
+            3,
+            11,
+            vec![0.25; 32],
+            32,
+            0,
+            vec![IndexKey::new([0, 1, 255])],
+            vec![0; batch_bytes],
+            vec![Vec::new()],
+            vec![0.0],
+            vec![0.0],
+            vec![1.25],
+            vec![-0.625],
+        )
+    }
+
+    #[tokio::test]
+    async fn small_segment_single_put_preserves_v2_bytes() {
+        let store = Arc::new(WriteProbe::default());
+        let istore = IndexStore::new(store.clone(), "idx".into());
+        let size = write_segment(&istore, "small.seg", &segment(512), 11)
+            .await
+            .unwrap();
+        assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+        assert_eq!(store.uploads.load(Ordering::SeqCst), 0);
+        let body = store
+            .get(&istore.full_path("small.seg"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let mut expected = b"SEG2".to_vec();
+        for value in [3u32, 11, 32] {
+            expected.extend_from_slice(&value.to_le_bytes());
+        }
+        expected.push(0);
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        for _ in 0..32 {
+            expected.extend_from_slice(&0.25f32.to_le_bytes());
+        }
+        expected.extend_from_slice(&3u32.to_le_bytes());
+        expected.extend_from_slice(&[0, 1, 255]);
+        expected.extend_from_slice(&512u64.to_le_bytes());
+        expected.extend_from_slice(&[0; 512]);
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&0u64.to_le_bytes());
+        for value in [0.0f32, 0.0, 1.25, -0.625] {
+            expected.extend_from_slice(&value.to_le_bytes());
+        }
+        let checksum = crc32fast::hash(&expected[4..]);
+        expected.extend_from_slice(&checksum.to_le_bytes());
+        assert_eq!(body.as_ref(), expected);
+        assert_eq!(size, expected.len() as u64);
+        let decoded = read_segment_full(&istore, "small.seg").await.unwrap();
+        assert_eq!(decoded.ids, segment(512).ids);
+        assert_eq!(decoded.batch_data.len(), 512);
+    }
+
+    #[tokio::test]
+    async fn multipart_segment_has_one_inflight_part_and_roundtrips() {
+        let store = Arc::new(WriteProbe::default());
+        let istore = IndexStore::new(store.clone(), "idx".into());
+        let seg = segment(16 * 1024 * 1024 + 17);
+        let size = write_segment(&istore, "large.seg", &seg, 11).await.unwrap();
+        assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+        assert_eq!(store.uploads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.peak_parts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .head(&istore.full_path("large.seg"))
+                .await
+                .unwrap()
+                .size,
+            size
+        );
+        let decoded = read_segment_full(&istore, "large.seg").await.unwrap();
+        assert_eq!(decoded.batch_data, seg.batch_data);
+    }
+
+    #[tokio::test]
+    async fn segment_upload_failures_are_returned() {
+        for failure in ["put", "start", "part", "complete"] {
+            let store = Arc::new(WriteProbe {
+                failure,
+                ..Default::default()
+            });
+            let istore = IndexStore::new(store.clone(), "idx".into());
+            let count = if failure == "put" {
+                512
+            } else {
+                8 * 1024 * 1024 + 17
+            };
+            let error = write_segment(&istore, "failed.seg", &segment(count), 11)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("injected upload failure"),
+                "{failure}: {error}"
+            );
+            let expected_aborts = usize::from(matches!(failure, "part" | "complete"));
+            assert_eq!(
+                store.aborts.load(Ordering::SeqCst),
+                expected_aborts,
+                "{failure}"
+            );
+            assert!(
+                istore
+                    .store
+                    .head(&istore.full_path("failed.seg"))
+                    .await
+                    .is_err()
+            );
+        }
+    }
 }

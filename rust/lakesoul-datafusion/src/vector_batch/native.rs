@@ -12,13 +12,15 @@ use arrow::datatypes::{DataType, Schema};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionState;
 use futures::{StreamExt, TryStreamExt};
-use lakesoul_common::IndexKind;
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::pk_locator::{PrefixMatch, VectorBlockSource};
-use lakesoul_io::vector::search::{LoadedShard, VectorHit, load_typed_shard};
+use lakesoul_io::vector::search::{
+    LoadedShard, VectorHit, VectorShardIdentity, load_typed_shard,
+};
 use lakesoul_metadata::error::LakeSoulMetaDataError;
 use lakesoul_metadata::index_catalog::{IndexReadLeaseGuard, VectorCatalog};
+use lakesoul_metadata::transfusion::DataFileInfo;
 use lakesoul_vector::rabitq::segment::IndexHeader;
 use lakesoul_vector::{IndexKey, SegmentEntry};
 use object_store::ObjectStore;
@@ -208,6 +210,47 @@ fn validate_coverage(active: &[String], segments: &[SegmentEntry]) -> Result<()>
     Ok(())
 }
 
+/// Group the coherent metadata view by logical partition and bucket. Append
+/// files in snapshot order so merge/file precedence is independent of paths.
+fn snapshot_shard_files(
+    table_root: &str,
+    files: &[DataFileInfo],
+    column: &str,
+) -> Result<Vec<(String, Vec<String>)>> {
+    let mut groups: BTreeMap<(String, u32), Vec<String>> = BTreeMap::new();
+    for file in files {
+        let bucket_id = file
+            .bucket_id
+            .and_then(|bucket| u32::try_from(bucket).ok())
+            .or_else(|| lakesoul_io::helpers::extract_hash_bucket_id(&file.path))
+            .ok_or_else(|| {
+                DataFusionError::NotImplemented(
+                    "batch files need hash bucket identities".into(),
+                )
+            })?;
+        groups
+            .entry((file.partition_desc.clone(), bucket_id))
+            .or_default()
+            .push(file.path.clone());
+    }
+    let mut shards = groups
+        .into_iter()
+        .map(|((partition_desc, bucket_id), files)| {
+            let identity = VectorShardIdentity {
+                table_root: table_root.to_string(),
+                partition_desc,
+                bucket_id,
+            };
+            identity
+                .prefix_for_column(column)
+                .map(|prefix| (prefix, files))
+                .map_err(|error| DataFusionError::External(error.into_boxed_error()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    shards.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(shards)
+}
+
 impl NativeBatchSnapshot {
     pub async fn prepare(
         provider: &LakeSoulTableProvider,
@@ -220,6 +263,12 @@ impl NativeBatchSnapshot {
         {
             return Err(DataFusionError::NotImplemented(
                 "native vector batch does not support time-travel views".into(),
+            ));
+        }
+        if provider.has_custom_merge_operators() {
+            return Err(DataFusionError::NotImplemented(
+                "native vector batch does not override custom LakeSoul merge semantics"
+                    .into(),
             ));
         }
         if provider.primary_keys != ["id"]
@@ -302,21 +351,11 @@ impl NativeBatchSnapshot {
                     "batch metric does not match target index".into(),
                 ));
             }
-            let files: Vec<String> =
-                metadata.data_files.iter().map(|f| f.path.clone()).collect();
-            let mut groups: Vec<_> = crate::index::build::group_files_by_shard(
-                &files,
-                IndexKind::Vector,
+            let groups = snapshot_shard_files(
+                &metadata.table_info.table_path,
+                &metadata.data_files,
                 column,
-            )
-            .into_iter()
-            .collect();
-            groups.sort_by(|a, b| a.0.cmp(&b.0));
-            if groups.iter().map(|(_, files)| files.len()).sum::<usize>() != files.len() {
-                return Err(DataFusionError::NotImplemented(
-                    "batch files need hash bucket identities".into(),
-                ));
-            }
+            )?;
             let mut shards = Vec::with_capacity(groups.len());
             for (prefix, files) in groups {
                 let view = metadata.index_views.get(&prefix).ok_or_else(|| {
@@ -862,6 +901,59 @@ fn finalize_hits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_groups_use_metadata_identity_and_keep_file_order() {
+        let file = |partition: &str, path: &str, bucket| DataFileInfo {
+            partition_desc: partition.into(),
+            path: path.into(),
+            bucket_id: Some(bucket),
+            ..Default::default()
+        };
+        let files = vec![
+            file(
+                "p=compactdir1,q=2",
+                "s3://bucket/table/compactdir9/p=ignored/part-a_3.vortex",
+                3,
+            ),
+            file(
+                "p=other,q=2",
+                "s3://bucket/table/compactdir1/part-b_3.vortex",
+                3,
+            ),
+            file(
+                "p=compactdir1,q=2",
+                "s3://bucket/table/compactdir10/part-c_3.vortex",
+                3,
+            ),
+        ];
+        let groups = snapshot_shard_files("s3://bucket/table", &files, "vec").unwrap();
+        assert_eq!(
+            groups,
+            vec![
+                (
+                    "table/_vector_index/vec/p=compactdir1/q=2/3".into(),
+                    vec![files[0].path.clone(), files[2].path.clone()]
+                ),
+                (
+                    "table/_vector_index/vec/p=other/q=2/3".into(),
+                    vec![files[1].path.clone()]
+                ),
+            ]
+        );
+        assert!(
+            snapshot_shard_files(
+                "/tmp/table",
+                &[DataFileInfo {
+                    partition_desc: "-5".into(),
+                    path: "/tmp/table/no_bucket.vortex".into(),
+                    ..Default::default()
+                }],
+                "vec"
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn work_parameters_cannot_overflow_or_disable_budget() {
         assert!(

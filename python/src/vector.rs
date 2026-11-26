@@ -283,7 +283,8 @@ fn run_shard_vector_index(
         pk_columns,
         SecretMap::from(object_store_options),
         default_fs,
-    );
+    )
+    .with_index_prefix(index_prefix.clone());
 
     let runtime = Runtime::new().map_err(|e| {
         PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
@@ -307,49 +308,107 @@ fn run_shard_vector_index(
             ))
         })?;
 
-        let (mode, builder) = match &resolved {
+        let (mode, builder, base_pin) = match &resolved {
             Some(view) if !force_rebuild => {
                 let resolved = to_resolved_shard(&index_prefix, view).map_err(|e| {
                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
                         "failed to serialize vector index segments: {e}"
                     ))
                 })?;
-                (CommitMode::Delta, builder.with_base(resolved))
+                let pins = [(index_prefix.clone(), view.commit_id)];
+                let pin = catalog
+                    .acquire_pinned_read_views(&pins, "python-vector-build")
+                    .await
+                    .map_err(|error| {
+                        pyo3::exceptions::PyRuntimeError::new_err(format!(
+                            "vector index build could not pin captured base at '{index_prefix}': {error}"
+                        ))
+                    })?;
+                (CommitMode::Delta, builder.with_base(resolved), Some(pin))
             }
-            _ => (CommitMode::Rebuild, builder),
+            _ => (CommitMode::Rebuild, builder, None),
         };
-        let outcome = if mode == CommitMode::Rebuild {
-            builder.rebuild().await
-        } else {
-            builder.build().await
-        }
-        .map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "vector index build failed: {:?}",
-                e
-            ))
-        })?;
-
-        if !outcome.new_segments.is_empty() {
-            let segments = to_catalog_segments(&outcome.new_segments, &covered_files);
-            lakesoul_vector::vector_commit::commit_vector_build(
-                &store,
-                &catalog,
-                &outcome.index_prefix,
-                &outcome.header,
-                segments,
-                outcome.upserted_keys,
-                mode,
-            )
-            .await
-            .map_err(|e| {
+        let check_base_pin = || -> PyResult<()> {
+            if let Some(pin) = &base_pin {
+                pin.ensure_valid().map_err(|error| {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "vector index build lost its captured base pin at '{index_prefix}': {error}"
+                    ))
+                })?;
+            }
+            Ok(())
+        };
+        let result = async {
+            check_base_pin()?;
+            // Let the build drain its object-store work before checking the pin again.
+            let build_result = if mode == CommitMode::Rebuild {
+                builder.rebuild().await
+            } else {
+                builder.build().await
+            };
+            if let Err(error) = check_base_pin() {
+                if let Ok(outcome) = &build_result {
+                    discard_unpublished_vector_segments(&store, outcome).await;
+                }
+                return Err(error);
+            }
+            let outcome = build_result.map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                    "vector index commit failed: {e}"
+                    "vector index build failed: {e:?}"
                 ))
             })?;
+
+            if !outcome.new_segments.is_empty() || !outcome.upserted_keys.is_empty() {
+                let segments =
+                    to_catalog_segments(&outcome.new_segments, &covered_files);
+                if let Err(error) = check_base_pin() {
+                    discard_unpublished_vector_segments(&store, &outcome).await;
+                    return Err(error);
+                }
+                // Keep the pin until mutation preparation and catalog CAS return.
+                lakesoul_vector::vector_commit::commit_vector_build(
+                    &store,
+                    &catalog,
+                    &outcome.index_prefix,
+                    &outcome.header,
+                    segments,
+                    outcome.upserted_keys,
+                    mode,
+                    resolved.as_ref(),
+                )
+                .await
+                .map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                        "vector index commit failed: {e}"
+                    ))
+                })?;
+            }
+            Ok("ok".to_string())
         }
-        Ok("ok".to_string())
+        .await;
+        // This per-call runtime can shut down before an async Drop release runs.
+        // A release failure must never override the observed publication result.
+        if let Some(pin) = base_pin
+            && let Err(error) = pin.release().await
+        {
+            log::warn!("could not release vector base pin at '{index_prefix}': {error}");
+        }
+        result
     })
+}
+
+async fn discard_unpublished_vector_segments(
+    store: &Arc<dyn ObjectStore>,
+    outcome: &lakesoul_io::vector::builder::ShardBuildOutcome,
+) {
+    use object_store::ObjectStoreExt;
+    let istore = lakesoul_vector::IndexStore::new(store.clone(), outcome.index_prefix.clone());
+    for segment in &outcome.new_segments {
+        let object = istore.full_path(&segment.segment_filename);
+        if let Err(error) = store.delete(&object).await {
+            log::warn!("could not remove unpublished vector segment '{object}': {error}");
+        }
+    }
 }
 
 fn to_resolved_shard(

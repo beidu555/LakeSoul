@@ -2052,16 +2052,42 @@ pub async fn maintain_indexes(
         return Ok(());
     };
     let table_name = format!("{}.{}", fresh_info.table_namespace, fresh_info.table_name);
-    let deferred = serde_json::from_str::<crate::catalog::LakeSoulTableProperty>(
+    let maintenance = serde_json::from_str::<crate::catalog::LakeSoulTableProperty>(
         &fresh_info.properties,
     )
-    .ok()
-    .and_then(|properties| properties.index_maintenance)
-    .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"));
-    let configs = crate::vector_index::parse_vector_index_from_table_properties(
-        &fresh_info.properties,
-    )
-    .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
+    .ok();
+    let deferred = maintenance
+        .as_ref()
+        .and_then(|properties| properties.index_maintenance.as_deref())
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"));
+    let vector_deferred = maintenance
+        .as_ref()
+        .and_then(|properties| properties.vector_index_maintenance.as_deref())
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"));
+    let balanced = crate::vector_maintenance::balanced_policy_enabled(&fresh_info.properties);
+    let balanced_table_id = balanced.then_some(fresh_info.table_id.clone());
+    let configs = if balanced
+        && !crate::vector_maintenance::balanced_visibility_supported(&fresh_info.properties)
+    {
+        debug!(
+            table_name,
+            "balanced vector optimization skipped for unsupported visibility; preserving normal LakeSoul writes"
+        );
+        Vec::new()
+    } else {
+        match crate::vector_index::parse_vector_index_from_table_properties(
+            &fresh_info.properties,
+        ) {
+            Ok(configs) => configs,
+            Err(error) => {
+                warn!(
+                    table_name,
+                    "optional vector configuration requires repair after data commit: {error}"
+                );
+                Vec::new()
+            }
+        }
+    };
     let text_configs =
         crate::text_index::parse_text_index_from_table_properties(&fresh_info.properties)
             .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
@@ -2075,7 +2101,9 @@ pub async fn maintain_indexes(
     }
 
     // One active-files listing serves both auto-rebuild policies.
-    let wants_vector_rebuild = !configs.is_empty()
+    let wants_vector_rebuild = !vector_deferred
+        && balanced_table_id.is_none()
+        && !configs.is_empty()
         && !primary_keys.is_empty()
         && configs
             .iter()
@@ -2109,7 +2137,7 @@ pub async fn maintain_indexes(
     let text_client = Arc::clone(client);
     let vector_config_count = configs.len();
     let vector_build = async {
-        if configs.is_empty() || primary_keys.is_empty() {
+        if vector_deferred || configs.is_empty() || primary_keys.is_empty() {
             return Ok(0usize);
         }
         let active = if wants_vector_rebuild {
@@ -2121,16 +2149,32 @@ pub async fn maintain_indexes(
         let span = tracing::Span::current();
         let built = tokio::task::spawn_blocking(move || {
             let _entered = span.enter();
-            lakesoul_io::session::GLOBAL_RUNTIME.block_on(
-                crate::vector_index::auto_build_vector_index(
-                    &configs,
-                    &vector_primary_keys,
-                    &vector_object_store_options,
-                    &vector_index_files,
-                    active.as_deref(),
-                    &vector_client.vector_index_catalog(),
-                ),
-            )
+            if let Some(table_id) = balanced_table_id {
+                let mut touched = vector_index_files.keys().cloned().collect::<Vec<_>>();
+                touched.sort();
+                lakesoul_io::session::GLOBAL_RUNTIME
+                    .block_on(
+                        crate::vector_maintenance::maintain_verified_vector_partitions(
+                            &vector_client,
+                            &table_id,
+                            &vector_primary_keys,
+                            &vector_object_store_options,
+                            &touched,
+                        ),
+                    )
+                    .map(|report| report.published)
+            } else {
+                lakesoul_io::session::GLOBAL_RUNTIME.block_on(
+                    crate::vector_index::auto_build_vector_index(
+                        &configs,
+                        &vector_primary_keys,
+                        &vector_object_store_options,
+                        &vector_index_files,
+                        active.as_deref(),
+                        &vector_client.vector_index_catalog(),
+                    ),
+                )
+            }
         })
         .await
         .map_err(|error| {
@@ -2208,7 +2252,15 @@ pub async fn maintain_indexes(
         built_shard_count = tracing::field::Empty,
     ));
     let (vector_built, text_built) = tokio::join!(vector_build, text_build);
-    vector_built?;
+    if let Err(error) = vector_built {
+        // This optional vector callback runs AFTER Native DATA publication.
+        // Parse/build/pin/claim failures defer only the derived index; manual
+        // vector build APIs still expose their original errors to their caller.
+        warn!(
+            table_name,
+            "optional vector maintenance deferred after data commit: {error}"
+        );
+    }
     text_built?;
     Ok(())
 }

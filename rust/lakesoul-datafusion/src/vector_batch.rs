@@ -39,7 +39,8 @@ use lakesoul_io::index::prefix::derive_index_prefixes;
 use lakesoul_io::pk_locator::{PrefixMatch, VectorBlockSource};
 use lakesoul_io::reader::{LakeSoulReader, SyncSendableMutableLakeSoulReader};
 use lakesoul_io::vector::search::{
-    LoadedShard, VectorHit, cached_typed_shard_for_store, load_typed_shard,
+    LoadedShard, OPTION_KEY_VECTOR_SHARD_IDENTITY, VectorHit, VectorShardIdentity,
+    cached_typed_shard_for_store, load_typed_shard,
 };
 use lakesoul_metadata::index_catalog::{
     IndexCommitView, VectorCatalog, VectorSegmentEntry,
@@ -333,22 +334,50 @@ fn bucket_files_by_prefix(
     files: &[String],
     column: &str,
 ) -> Vec<(String, Vec<String>)> {
-    let mut by_bucket: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut by_prefix: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for file in files {
-        let Some(bucket) = lakesoul_io::helpers::extract_hash_bucket_id(file) else {
-            continue;
-        };
-        by_bucket.entry(bucket).or_default().push(file.clone());
-    }
-    let mut buckets = Vec::with_capacity(by_bucket.len());
-    for (_, bucket_files) in by_bucket {
-        let derived =
-            derive_index_prefixes(&bucket_files, table_prefix, IndexKind::Vector, column);
+        let derived = derive_index_prefixes(
+            std::slice::from_ref(file),
+            table_prefix,
+            IndexKind::Vector,
+            column,
+        );
         if let Some((prefix, _)) = derived.into_iter().next() {
-            buckets.push((prefix, bucket_files));
+            by_prefix.entry(prefix).or_default().push(file.clone());
         }
     }
-    buckets
+    by_prefix.into_iter().collect()
+}
+
+/// Group trusted per-file metadata identities without consulting physical parents.
+fn bucket_files_by_identity(
+    files: &[String],
+    identities: &[VectorShardIdentity],
+    column: &str,
+) -> DFResult<(
+    Vec<(String, Vec<String>)>,
+    HashMap<String, VectorShardIdentity>,
+)> {
+    if files.len() != identities.len() {
+        return Err(DataFusionError::Internal(
+            "vector batch shard identities must align with data files".into(),
+        ));
+    }
+    let mut by_prefix: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut shard_identities = HashMap::new();
+    for (file, identity) in files.iter().zip(identities) {
+        let prefix = identity
+            .prefix_for_column(column)
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        by_prefix
+            .entry(prefix.clone())
+            .or_default()
+            .push(file.clone());
+        shard_identities
+            .entry(prefix)
+            .or_insert_with(|| identity.clone());
+    }
+    Ok((by_prefix.into_iter().collect(), shard_identities))
 }
 
 /// Default queries per batch for one snapshot.
@@ -378,11 +407,7 @@ fn adaptive_batch_size(
         let Some(view) = views.get(prefix).and_then(Option::as_ref) else {
             return false;
         };
-        let covered: Vec<&str> = view
-            .segments
-            .iter()
-            .flat_map(|segment| segment.data_files.iter().map(String::as_str))
-            .collect();
+        let covered = shard_coverage_names(view);
         can_skip_verification(
             cdc_column,
             view.mutation_head.is_none(),
@@ -409,13 +434,76 @@ pub async fn search_vector_batch(
     cdc_column: &str,
     request: &VectorBatchRequest,
 ) -> DFResult<Vec<Vec<i64>>> {
+    let buckets = bucket_files_by_prefix(table_prefix, files, &request.column);
+    search_vector_batch_grouped(
+        catalog,
+        store,
+        table_prefix,
+        files,
+        locations,
+        schema,
+        primary_keys,
+        cdc_column,
+        buckets,
+        HashMap::new(),
+        request,
+    )
+    .await
+}
+
+/// Metadata-aware entry; identities are aligned with `files` and remain local
+/// to their partition/bucket's verification reader.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn search_vector_batch_with_shard_identities(
+    catalog: &VectorCatalog,
+    store: &Arc<dyn ObjectStore>,
+    table_prefix: &str,
+    files: &[String],
+    locations: &[StorePath],
+    identities: &[VectorShardIdentity],
+    schema: &SchemaRef,
+    primary_keys: &[String],
+    cdc_column: &str,
+    request: &VectorBatchRequest,
+) -> DFResult<Vec<Vec<i64>>> {
+    let (buckets, shard_identities) =
+        bucket_files_by_identity(files, identities, &request.column)?;
+    search_vector_batch_grouped(
+        catalog,
+        store,
+        table_prefix,
+        files,
+        locations,
+        schema,
+        primary_keys,
+        cdc_column,
+        buckets,
+        shard_identities,
+        request,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_vector_batch_grouped(
+    catalog: &VectorCatalog,
+    store: &Arc<dyn ObjectStore>,
+    table_prefix: &str,
+    files: &[String],
+    locations: &[StorePath],
+    schema: &SchemaRef,
+    primary_keys: &[String],
+    cdc_column: &str,
+    buckets: Vec<(String, Vec<String>)>,
+    shard_identities: HashMap<String, VectorShardIdentity>,
+    request: &VectorBatchRequest,
+) -> DFResult<Vec<Vec<i64>>> {
     if request.queries.is_empty() {
         return Ok(Vec::new());
     }
     // Resolve every bucket's shard once for the whole call: the batch-size
     // decision and every chunk read the same views.  Resolving per chunk used
     // to cost one catalog round trip per chunk.
-    let buckets = bucket_files_by_prefix(table_prefix, files, &request.column);
     // Exact re-rank reads the stored vectors straight from the data files, so
     // it needs the object-store location of each file (the URIs are only used
     // for the index prefixes).
@@ -468,6 +556,7 @@ pub async fn search_vector_batch(
         // bounded.  Results are concatenated in query order.
         let views = &views;
         let buckets = &buckets;
+        let shard_identities = &shard_identities;
         let chunk_futures =
             request
                 .queries
@@ -487,6 +576,7 @@ pub async fn search_vector_batch(
                             primary_keys,
                             cdc_column,
                             &file_locations,
+                            shard_identities,
                             &chunk_request,
                         )
                         .await?;
@@ -520,6 +610,7 @@ pub async fn search_vector_batch(
         primary_keys,
         cdc_column,
         &file_locations,
+        &shard_identities,
         request,
     )
     .await
@@ -539,6 +630,7 @@ async fn search_vector_batch_chunk(
     primary_keys: &[String],
     cdc_column: &str,
     file_locations: &std::collections::HashMap<String, StorePath>,
+    shard_identities: &HashMap<String, VectorShardIdentity>,
     request: &VectorBatchRequest,
 ) -> DFResult<Vec<Vec<i64>>> {
     // The index stores arrow-Row encoded primary keys; the codec must match
@@ -567,11 +659,7 @@ async fn search_vector_batch_chunk(
                 "no vector index commit for shard '{prefix}'"
             ))
         })?;
-        let covered: Vec<&str> = view
-            .segments
-            .iter()
-            .flat_map(|segment| segment.data_files.iter().map(String::as_str))
-            .collect();
+        let covered = shard_coverage_names(view);
         let skip_verification = !force_verify
             && can_skip_verification(
                 cdc_column,
@@ -762,6 +850,7 @@ async fn search_vector_batch_chunk(
                         &layout,
                         table_prefix,
                         &shard_files[index],
+                        shard_identities.get(&buckets[index].0),
                         &pk_schema,
                         primary_keys,
                         &codec,
@@ -862,10 +951,22 @@ fn bucket_file_ranks(
         let Some(view) = views.get(prefix).and_then(Option::as_ref) else {
             continue;
         };
-        for segment in &view.segments {
-            for file in &segment.data_files {
-                let rank = ranks.entry(file.clone()).or_insert(0);
-                *rank = (*rank).max(segment.birth_version);
+        match view.covered_files.as_deref() {
+            Some(coverage) => {
+                for (file, rank) in
+                    lakesoul_metadata::index_catalog::coverage_ranks(coverage)
+                {
+                    let entry = ranks.entry(file.to_owned()).or_insert(0);
+                    *entry = (*entry).max(rank);
+                }
+            }
+            None => {
+                for segment in &view.segments {
+                    for file in &segment.data_files {
+                        let rank = ranks.entry(file.clone()).or_insert(0);
+                        *rank = (*rank).max(segment.birth_version);
+                    }
+                }
             }
         }
     }
@@ -1347,6 +1448,7 @@ async fn read_live_keys(
     layout: &KeyLayout,
     table_prefix: &str,
     files: &[String],
+    shard_identity: Option<&VectorShardIdentity>,
     pk_schema: &SchemaRef,
     primary_keys: &[String],
     codec: &KeyCodec,
@@ -1376,14 +1478,21 @@ async fn read_live_keys(
             Expr::Column(Column::new_unqualified(name.clone())).in_list(values, false),
         );
     }
-    let config = LakeSoulIOConfigBuilder::default()
+    let mut builder = LakeSoulIOConfigBuilder::default()
         .with_files(files.to_vec())
         .with_primary_keys(primary_keys.to_vec())
         .with_schema(Arc::clone(pk_schema))
         .with_prefix(table_prefix.to_string())
         .with_filters(filters)
-        .with_option(OPTION_KEY_FILE_FILTER_PUSHDOWN, "true")
-        .build();
+        .with_option(OPTION_KEY_FILE_FILTER_PUSHDOWN, "true");
+    if let Some(identity) = shard_identity {
+        builder = builder.with_option(
+            OPTION_KEY_VECTOR_SHARD_IDENTITY,
+            serde_json::to_string(identity)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?,
+        );
+    }
+    let config = builder.build();
     let layout = layout.clone();
     // The reader's async API is not `Send`, so it runs on the blocking pool.
     tokio::task::spawn_blocking(move || -> DFResult<HashSet<IndexKey>> {
@@ -1456,6 +1565,26 @@ fn covered_files_are_active(active_files: &[String], covered_files: &[&str]) -> 
         .all(|path| active.contains(path.rsplit('/').next().unwrap_or(path)))
 }
 
+/// Covered file names of one shard commit.
+///
+/// Prefers the commit-level coverage; legacy commits (and artifacts whose lists
+/// are incomplete) fall back to the union of the segment descriptors, and an
+/// empty result keeps meaning "unknown", which never skips verification.
+fn shard_coverage_names<'a>(
+    view: &'a lakesoul_metadata::index_catalog::IndexCommitView<
+        lakesoul_metadata::index_catalog::VectorSegmentEntry,
+    >,
+) -> Vec<&'a str> {
+    match view.covered_files.as_deref() {
+        Some(coverage) => lakesoul_metadata::index_catalog::coverage_names(coverage),
+        None => view
+            .segments
+            .iter()
+            .flat_map(|segment| segment.data_files.iter().map(String::as_str))
+            .collect(),
+    }
+}
+
 pub(crate) fn can_skip_verification(
     cdc_column: &str,
     mutation_head_absent: bool,
@@ -1491,7 +1620,70 @@ fn decode_ids_refs(codec: &KeyCodec, keys: &[&IndexKey]) -> DFResult<Vec<i64>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_skip_verification, candidate_files_covered};
+    use super::{
+        bucket_files_by_identity, bucket_files_by_prefix, can_skip_verification,
+        candidate_files_covered,
+    };
+    use lakesoul_io::vector::search::VectorShardIdentity;
+
+    #[test]
+    fn fallback_buckets_remain_separate_across_partitions() {
+        let files = [
+            "/tmp/table/compactdir9/p=1/part-a_3.vortex",
+            "/tmp/table/compactdir1/p=2/part-b_3.vortex",
+            "/tmp/table/compactdir10/p=1/part-c_3.vortex",
+        ]
+        .map(str::to_string);
+        let buckets = bucket_files_by_prefix("/tmp/table", &files, "vec");
+        assert_eq!(
+            buckets,
+            vec![
+                (
+                    "/tmp/table/_vector_index/vec/p=1/3".into(),
+                    vec![files[0].clone(), files[2].clone()]
+                ),
+                (
+                    "/tmp/table/_vector_index/vec/p=2/3".into(),
+                    vec![files[1].clone()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_batch_groups_preserve_raw_partitions_and_file_order() {
+        let files = [
+            "s3://bucket/table/compactdir9/wrong/part-a_3.vortex",
+            "s3://bucket/table/compactdir1/wrong/part-b_3.vortex",
+            "s3://bucket/table/compactdir10/wrong/part-c_3.vortex",
+        ]
+        .map(str::to_string);
+        let identity = |partition: &str| VectorShardIdentity {
+            table_root: "s3://bucket/table".into(),
+            partition_desc: partition.into(),
+            bucket_id: 3,
+        };
+        let first = identity("p=compactdir1,q=a%2Cb");
+        let second = identity("p=other,q=2");
+        let identities = [first.clone(), second.clone(), first.clone()];
+        let (buckets, by_prefix) =
+            bucket_files_by_identity(&files, &identities, "vec").unwrap();
+        let first_prefix = first.prefix_for_column("vec").unwrap();
+        let second_prefix = second.prefix_for_column("vec").unwrap();
+        assert_eq!(
+            buckets,
+            vec![
+                (
+                    first_prefix.clone(),
+                    vec![files[0].clone(), files[2].clone()]
+                ),
+                (second_prefix.clone(), vec![files[1].clone()]),
+            ]
+        );
+        assert_eq!(by_prefix.get(&first_prefix), Some(&first));
+        assert_eq!(by_prefix.get(&second_prefix), Some(&second));
+        assert!(bucket_files_by_identity(&files, &identities[..1], "vec").is_err());
+    }
 
     fn files(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_string()).collect()

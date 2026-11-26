@@ -51,6 +51,9 @@ pub struct VectorShardIndexBuilder {
     object_store_options: SecretMap,
     default_fs: Option<String>,
     base: Option<ResolvedIndex>,
+    target_prefix: Option<String>,
+    output_subprefix: Option<String>,
+    streaming_incremental: bool,
 }
 
 /// Whether fresh/rebuild builds use the two-pass streaming reader.
@@ -80,7 +83,92 @@ impl VectorShardIndexBuilder {
             object_store_options,
             default_fs,
             base: None,
+            target_prefix: None,
+            output_subprefix: None,
+            // Trial only: retain the current incremental path unless requested.
+            // The fresh/rebuild chunk streaming switch remains independent.
+            streaming_incremental: std::env::var(
+                "LAKESOUL_TRIAL_VECTOR_STREAMING_INCREMENTAL",
+            )
+            .is_ok_and(|value| value == "1"),
         }
+    }
+
+    /// Consume incremental source batches as the reader yields them instead
+    /// of retaining the full Arrow and extracted-vector suffix. Encoded delta
+    /// buffers and mutation keys are still retained until the final flush.
+    /// This does not change fresh/rebuild chunk streaming or publication.
+    pub fn with_streaming_incremental(mut self, enabled: bool) -> Self {
+        self.streaming_incremental = enabled;
+        self
+    }
+
+    /// Set the canonical metadata-derived destination for every build mode.
+    /// Physical input directories must not determine the catalog identity.
+    pub fn with_index_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.target_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Write unpublished objects beneath a caller-protected build namespace.
+    /// The caller must register/renew artifact protection before building and
+    /// keep it until source-fenced publication; this setter alone is not a lease.
+    pub fn with_output_subprefix(
+        mut self,
+        prefix: impl Into<String>,
+    ) -> Result<Self, lakesoul_vector::RabitqError> {
+        let prefix = prefix.into();
+        let clean = prefix.trim_end_matches('/');
+        if clean.is_empty()
+            || clean.starts_with('/')
+            || clean.contains(':')
+            || clean.contains('\\')
+            || clean.chars().any(char::is_control)
+            || clean
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(lakesoul_vector::RabitqError::InvalidConfig(
+                "invalid vector build output subprefix",
+            ));
+        }
+        self.output_subprefix = Some(clean.to_owned());
+        Ok(self)
+    }
+
+    fn output_store(&self, index_prefix: &str) -> IndexStore {
+        let prefix = self
+            .output_subprefix
+            .as_ref()
+            .map(|sub| format!("{}/{sub}", index_prefix.trim_end_matches('/')))
+            .unwrap_or_else(|| index_prefix.to_owned());
+        IndexStore::new(self.store.clone(), prefix)
+    }
+
+    fn rebase_output_segments(&self, segments: &mut [SegmentEntry]) {
+        if let Some(sub) = &self.output_subprefix {
+            for segment in segments {
+                segment.segment_filename = format!("{sub}/{}", segment.segment_filename);
+            }
+        }
+    }
+
+    fn validate_target_prefix(&self) -> Result<(), lakesoul_vector::RabitqError> {
+        if let Some(target) = &self.target_prefix {
+            if target.trim_end_matches('/').is_empty() {
+                return Err(lakesoul_vector::RabitqError::InvalidConfig(
+                    "vector index target prefix must not be empty",
+                ));
+            }
+            if let Some(base) = &self.base
+                && target.trim_end_matches('/') != base.index_prefix.trim_end_matches('/')
+            {
+                return Err(lakesoul_vector::RabitqError::InvalidConfig(
+                    "vector index base and canonical target prefixes differ",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Run an incremental build on top of the resolved base commit.
@@ -90,6 +178,9 @@ impl VectorShardIndexBuilder {
     }
 
     pub fn index_prefix(&self) -> String {
+        if let Some(prefix) = &self.target_prefix {
+            return prefix.trim_end_matches('/').to_string();
+        }
         self.base
             .as_ref()
             .map(|base| base.index_prefix.clone())
@@ -107,7 +198,9 @@ impl VectorShardIndexBuilder {
     /// A base index is only updated incrementally while its stored key layout
     /// matches the current primary-key columns; after a schema change the
     /// shard is rebuilt from scratch so the index keys stay comparable with
-    /// the data files' key layout.
+    /// the data files' key layout. A key-layout change requires the caller to
+    /// provide complete shard inputs to `rebuild`; the delta suffix alone must
+    /// never be published as a replacement.
     pub fn build(
         self,
     ) -> LocalBoxFuture<'static, Result<ShardBuildOutcome, lakesoul_vector::RabitqError>>
@@ -122,7 +215,25 @@ impl VectorShardIndexBuilder {
     async fn build_impl(self) -> Result<ShardBuildOutcome, lakesoul_vector::RabitqError> {
         use lakesoul_vector::RabitqError;
 
+        self.validate_target_prefix()?;
         let index_prefix = self.index_prefix();
+        if self.streaming_incremental
+            && let Some(base) = self.base.clone()
+        {
+            let stream = stream_shard_batches(
+                self.file_paths.clone(),
+                self.pk_columns.clone(),
+                vec![self.config.column_name.clone()],
+                self.object_store_options
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+                self.default_fs.clone(),
+            );
+            return self
+                .build_incremental_from_stream(base, index_prefix, stream)
+                .await;
+        }
         if self.base.is_none()
             && streaming_build_enabled()
             && let Some(outcome) =
@@ -130,10 +241,23 @@ impl VectorShardIndexBuilder {
         {
             return Ok(outcome);
         }
-        let (codec, all_batches) = self
+        let read_started = std::time::Instant::now();
+        let (codec, all_batches, source_keys) = self
             .read_batches()
             .await
             .map_err(|e| RabitqError::Io(format!("Failed to read: {}", e)))?;
+        if std::env::var("LAKESOUL_VECTOR_BUCKET_TIMING").is_ok_and(|value| value == "1")
+        {
+            eprintln!(
+                "VECTOR_BUCKET_READ batches={} vectors={} ms={}",
+                all_batches.len(),
+                all_batches
+                    .iter()
+                    .map(|batch| batch.ids.len())
+                    .sum::<usize>(),
+                read_started.elapsed().as_millis(),
+            );
+        }
         let key_kind = codec.as_ref().map(KeyCodec::kind_hash).unwrap_or(0);
 
         if all_batches.is_empty() {
@@ -142,7 +266,7 @@ impl VectorShardIndexBuilder {
                     index_prefix,
                     header: base.header.clone(),
                     new_segments: Vec::new(),
-                    upserted_keys: Vec::new(),
+                    upserted_keys: source_keys,
                 }),
                 None => Err(RabitqError::InvalidPersistence(
                     "no vectors found in data files",
@@ -155,15 +279,17 @@ impl VectorShardIndexBuilder {
         };
         let header = IndexHeader::deserialize(&base.header)?;
         if header.key_kind != key_kind {
-            warn!(
-                "vector index key layout changed (index kind {:#x}, data kind \
-                 {:#x}); rebuilding the shard",
-                header.key_kind, key_kind
-            );
-            return self.build_fresh(index_prefix, key_kind, all_batches).await;
+            return Err(RabitqError::InvalidPersistence(
+                "vector key layout changed; a rebuild from the complete shard snapshot is required",
+            ));
         }
-        self.build_incremental(base, index_prefix, header, all_batches)
-            .await
+        let mut outcome = self
+            .build_incremental(base, index_prefix, header, all_batches)
+            .await?;
+        // Null vectors produce no new encoded row but must still invalidate a
+        // previously indexed value for the same key.
+        outcome.upserted_keys = source_keys;
+        Ok(outcome)
     }
 
     /// Force a full rebuild of the shard index from scratch.
@@ -191,6 +317,7 @@ impl VectorShardIndexBuilder {
     ) -> Result<ShardBuildOutcome, lakesoul_vector::RabitqError> {
         use lakesoul_vector::RabitqError;
 
+        self.validate_target_prefix()?;
         let index_prefix = self.index_prefix();
         if streaming_build_enabled()
             && let Some(outcome) =
@@ -198,7 +325,7 @@ impl VectorShardIndexBuilder {
         {
             return Ok(outcome);
         }
-        let (codec, all_batches) = self
+        let (codec, all_batches, _source_keys) = self
             .read_batches()
             .await
             .map_err(|e| RabitqError::Io(format!("Failed to read: {}", e)))?;
@@ -349,7 +476,7 @@ impl VectorShardIndexBuilder {
         let mut pass2_slot = Some(pass2);
         let make_stream =
             move || pass2_slot.take().expect("pass 2 stream is consumed once");
-        let istore = IndexStore::new(self.store.clone(), index_prefix.clone());
+        let istore = self.output_store(&index_prefix);
         let chunk_bytes = std::env::var("LAKESOUL_VECTOR_BUILD_CHUNK_BYTES")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -365,6 +492,7 @@ impl VectorShardIndexBuilder {
         for segment in &mut new_segments {
             segment.data_files = self.file_paths.clone();
         }
+        self.rebase_output_segments(&mut new_segments);
         info!(
             "Fresh index built successfully (streaming input, {} segments, chunk={} MiB)",
             new_segments.len(),
@@ -434,7 +562,7 @@ impl VectorShardIndexBuilder {
         let index = builder.build(make_stream).await?;
 
         info!("Writing index segments...");
-        let istore = IndexStore::new(self.store.clone(), index_prefix.clone());
+        let istore = self.output_store(&index_prefix);
         let (header, mut new_segments) =
             index.write_base_segments(&istore).await.map_err(|e| {
                 warn!("Failed to write index segments: {:?}", e);
@@ -445,6 +573,7 @@ impl VectorShardIndexBuilder {
         for segment in &mut new_segments {
             segment.data_files = self.file_paths.clone();
         }
+        self.rebase_output_segments(&mut new_segments);
         info!("Fresh index built successfully");
         Ok(ShardBuildOutcome {
             index_prefix,
@@ -475,23 +604,47 @@ impl VectorShardIndexBuilder {
             self.file_paths.len()
         );
 
+        let timing = std::env::var("LAKESOUL_VECTOR_BUCKET_TIMING")
+            .is_ok_and(|value| value == "1");
+        let load_started = std::time::Instant::now();
         let mut builder =
             IvfRabitqBuilder::load(&istore, &header, &base_segments).await?;
+        let load_ms = load_started.elapsed().as_millis();
 
+        let batch_count = all_batches.len();
         let mut total = 0usize;
-        for batch in &all_batches {
+        let insert_started = std::time::Instant::now();
+        for batch in all_batches {
             total += batch.ids.len();
-            builder.insert_batch(batch.clone())?;
+            builder.insert_batch(batch)?;
         }
+        let insert_ms = insert_started.elapsed().as_millis();
         info!("Inserted {} vectors", total);
+        if std::env::var("LAKESOUL_VECTOR_BUCKET_TIMING").is_ok_and(|value| value == "1")
+        {
+            eprintln!(
+                "VECTOR_INCREMENTAL_INPUT mode=materialized batches={batch_count} vectors={total}"
+            );
+        }
 
+        let output = self.output_store(&index_prefix);
+        let flush_started = std::time::Instant::now();
         let (header, mut new_segments, upserted_keys) =
-            builder.flush_with_mutations(&istore).await?;
+            builder.flush_with_mutations(&output).await?;
+        if timing {
+            eprintln!(
+                "VECTOR_INCREMENTAL_PHASE load_ms={load_ms} insert_ms={insert_ms} flush_ms={} base_segments={} new_segments={}",
+                flush_started.elapsed().as_millis(),
+                base_segments.len(),
+                new_segments.len(),
+            );
+        }
         // The delta covers exactly the files this build read; the base
         // segments keep the coverage they were committed with.
         for segment in &mut new_segments {
             segment.data_files = self.file_paths.clone();
         }
+        self.rebase_output_segments(&mut new_segments);
         info!(
             keys = upserted_keys.len(),
             "Incremental index update complete"
@@ -504,22 +657,147 @@ impl VectorShardIndexBuilder {
         })
     }
 
+    /// Use the same MOR stream and batch boundaries as read_batches, retaining
+    /// only the current Arrow/extracted batch. No output object is written until
+    /// the entire source stream has succeeded, including extraction/key checks.
+    async fn build_incremental_from_stream<S>(
+        self,
+        base: ResolvedIndex,
+        index_prefix: String,
+        stream: S,
+    ) -> Result<ShardBuildOutcome, lakesoul_vector::RabitqError>
+    where
+        S: futures::Stream<Item = crate::Result<arrow_array::RecordBatch>>,
+    {
+        use lakesoul_vector::RabitqError;
+
+        let mut stream = Box::pin(stream);
+        let mut codec: Option<KeyCodec> = None;
+        let mut builder: Option<IvfRabitqBuilder> = None;
+        let mut source_keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut batch_count = 0usize;
+        let mut total_vectors = 0usize;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|error| {
+                RabitqError::Io(format!("Failed to read incremental stream: {error}"))
+            })?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            if codec.is_none() {
+                let layout =
+                    KeyLayout::from_schema(batch.schema().as_ref(), &self.pk_columns)
+                        .map_err(|error| {
+                            RabitqError::Io(format!("key layout: {error}"))
+                        })?;
+                let keys = KeyCodec::new(layout)
+                    .map_err(|error| RabitqError::Io(format!("key codec: {error}")))?;
+                let header = IndexHeader::deserialize(&base.header)?;
+                if header.key_kind != keys.kind_hash() {
+                    return Err(RabitqError::InvalidPersistence(
+                        "vector key layout changed; a rebuild from the complete shard snapshot is required",
+                    ));
+                }
+                let segments = base.segments_as::<SegmentEntry>().map_err(|error| {
+                    RabitqError::Io(format!("invalid base segments: {error}"))
+                })?;
+                let input = IndexStore::new(self.store.clone(), index_prefix.clone());
+                builder = Some(IvfRabitqBuilder::load(&input, &header, &segments).await?);
+                codec = Some(keys);
+            }
+            let codec = codec.as_ref().expect("non-empty stream initialized codec");
+            // The extractor intentionally omits NULL vectors. All source keys
+            // must still mask old indexed copies, just as read_batches does.
+            for key in codec
+                .encode_batch(&batch)
+                .map_err(|error| RabitqError::Io(format!("source keys: {error}")))?
+            {
+                if seen.insert(key.clone()) {
+                    source_keys.push(key);
+                }
+            }
+            let vectors = extract_vector_batch(
+                &batch,
+                codec,
+                &self.config.column_name,
+                self.config.dim,
+            )
+            .map_err(|error| RabitqError::Io(format!("extract vectors: {error}")))?;
+            batch_count += 1;
+            total_vectors += vectors.ids.len();
+            builder
+                .as_mut()
+                .expect("non-empty stream initialized builder")
+                .insert_batch(vectors)?;
+        }
+        let Some(builder) = builder else {
+            // An empty visible source preserves the base header and writes no
+            // segment, matching the original no-batch path.
+            return Ok(ShardBuildOutcome {
+                index_prefix,
+                header: base.header,
+                new_segments: Vec::new(),
+                upserted_keys: source_keys,
+            });
+        };
+        if std::env::var("LAKESOUL_VECTOR_BUCKET_TIMING").is_ok_and(|value| value == "1")
+        {
+            eprintln!(
+                "VECTOR_INCREMENTAL_INPUT mode=streaming batches={batch_count} vectors={total_vectors}"
+            );
+        }
+        // source_keys already retains the public mutation result. Release the
+        // duplicate membership set before segment serialization/IO peaks.
+        drop(seen);
+        let output = self.output_store(&index_prefix);
+        let (header, mut new_segments, _inserted_keys) =
+            builder.flush_with_mutations(&output).await?;
+        for segment in &mut new_segments {
+            segment.data_files = self.file_paths.clone();
+        }
+        self.rebase_output_segments(&mut new_segments);
+        Ok(ShardBuildOutcome {
+            index_prefix,
+            header: header.serialize(),
+            new_segments,
+            upserted_keys: source_keys,
+        })
+    }
+
     /// Read the shard's rows and build the key codec from the data schema.
     ///
-    /// Returns `(None, [])` when the shard's data files hold no rows.
+    /// Return every visible source key too: vector-null updates must mask old
+    /// encoded copies even though the extractor emits no replacement vector.
+    /// Returns `(None, [], [])` when the shard's data files hold no rows.
     fn read_batches<'a>(
         &'a self,
-    ) -> LocalBoxFuture<'a, crate::Result<(Option<KeyCodec>, Vec<IdAndVecBatch>)>> {
+    ) -> LocalBoxFuture<
+        'a,
+        crate::Result<(
+            Option<KeyCodec>,
+            Vec<IdAndVecBatch>,
+            Vec<lakesoul_vector::IndexKey>,
+        )>,
+    > {
         let future: LocalBoxFuture<
             'a,
-            crate::Result<(Option<KeyCodec>, Vec<IdAndVecBatch>)>,
+            crate::Result<(
+                Option<KeyCodec>,
+                Vec<IdAndVecBatch>,
+                Vec<lakesoul_vector::IndexKey>,
+            )>,
         > = Box::pin(Self::read_batches_impl(self));
         future
     }
 
     async fn read_batches_impl(
         &self,
-    ) -> crate::Result<(Option<KeyCodec>, Vec<IdAndVecBatch>)> {
+    ) -> crate::Result<(
+        Option<KeyCodec>,
+        Vec<IdAndVecBatch>,
+        Vec<lakesoul_vector::IndexKey>,
+    )> {
         let vec_col = self.config.column_name.clone();
         let dim = self.config.dim;
 
@@ -533,15 +811,24 @@ impl VectorShardIndexBuilder {
         .await?;
 
         let Some(schema) = batches.first().map(|batch| batch.schema()) else {
-            return Ok((None, Vec::new()));
+            return Ok((None, Vec::new(), Vec::new()));
         };
         let codec =
             KeyCodec::new(KeyLayout::from_schema(schema.as_ref(), &self.pk_columns)?)?;
+        let mut source_keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for batch in &batches {
+            for key in codec.encode_batch(batch)? {
+                if seen.insert(key.clone()) {
+                    source_keys.push(key);
+                }
+            }
+        }
         let batches = batches
             .iter()
             .map(|batch| extract_vector_batch(batch, &codec, &vec_col, dim))
             .collect::<crate::Result<Vec<_>>>()?;
-        Ok((Some(codec), batches))
+        Ok((Some(codec), batches, source_keys))
     }
 
     /// Read all rows via LakeSoulReader (handles merge-on-read, CDC, etc.)
@@ -549,6 +836,10 @@ impl VectorShardIndexBuilder {
         Ok(self.read_batches().await?.1)
     }
 }
+
+#[cfg(test)]
+#[path = "incremental_stream_tests.rs"]
+mod incremental_stream_tests;
 
 #[cfg(test)]
 mod tests {
@@ -562,6 +853,114 @@ mod tests {
     use crate::config::LakeSoulIOConfigBuilder;
     use crate::file_format::PhysicalFormat;
     use crate::writer::create_writer_with_io_config;
+
+    #[test]
+    fn explicit_destination_is_independent_of_compaction_directories() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let canonical = crate::index::prefix::canonical_index_prefix(
+            "/table",
+            "p=1",
+            0,
+            IndexKind::Vector,
+            "vec",
+        )
+        .unwrap();
+        let builder = VectorShardIndexBuilder::new(
+            store,
+            VectorIndexConfig {
+                column_name: "vec".into(),
+                dim: 2,
+                nlist: 1,
+                ..Default::default()
+            },
+            vec!["/table/compactdir2/p=1/part-new_0.vortex".into()],
+            vec!["id".into()],
+            SecretMap::default(),
+            None,
+        )
+        .with_index_prefix(canonical.clone());
+        assert_eq!(builder.index_prefix(), canonical);
+        assert!(builder.validate_target_prefix().is_ok());
+        let builder = builder.with_output_subprefix("_builds/protected").unwrap();
+        assert_eq!(builder.index_prefix(), canonical);
+        assert_eq!(
+            builder.output_store(&canonical).prefix(),
+            format!("{canonical}/_builds/protected/")
+        );
+        let wrong = ResolvedIndex {
+            kind: IndexKind::Vector,
+            index_prefix: "/table/compactdir2/_vector_index/vec/-5/0".into(),
+            commit_id: 1,
+            generation: 1,
+            version: 1,
+            header: Vec::new(),
+            segments: serde_json::json!([]),
+            mutation_head: None,
+            mutation_records: 0,
+        };
+        assert!(builder.with_base(wrong).validate_target_prefix().is_err());
+    }
+
+    #[tokio::test]
+    async fn source_keys_include_rows_whose_vectors_are_null() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::UInt64, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    2,
+                ),
+                true,
+            ),
+        ]));
+        let vectors = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            2,
+            Arc::new(Float32Array::from(vec![1.0, 2.0, 0.0, 0.0])),
+            Some(arrow_buffer::NullBuffer::from(vec![true, false])),
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1, 2])), Arc::new(vectors)],
+        )?;
+        let mut writer = create_writer_with_io_config(
+            LakeSoulIOConfigBuilder::new()
+                .with_prefix(temp.path().to_string_lossy().into_owned())
+                .with_schema(schema)
+                .with_physical_format(PhysicalFormat::VortexCompact)
+                .build(),
+        )
+        .await?;
+        writer.write_record_batch(batch).await?;
+        let outputs = writer.flush_and_close().await?;
+        let builder = VectorShardIndexBuilder::new(
+            Arc::new(LocalFileSystem::new()),
+            VectorIndexConfig {
+                column_name: "vec".into(),
+                dim: 2,
+                nlist: 1,
+                ..Default::default()
+            },
+            outputs.into_iter().map(|out| out.file_path).collect(),
+            vec!["id".into()],
+            SecretMap::new(),
+            None,
+        );
+        let (codec, vectors, source_keys) = builder.read_batches().await?;
+        assert!(codec.is_some());
+        assert_eq!(
+            source_keys.len(),
+            2,
+            "null update must invalidate its old key"
+        );
+        assert_eq!(
+            vectors.iter().map(|batch| batch.ids.len()).sum::<usize>(),
+            1
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn read_vector_batches_from_vortex_compact() -> crate::Result<()> {
@@ -633,6 +1032,33 @@ mod tests {
                 .iter()
                 .all(|batch| batch.vectors.len() == batch.ids.len() * dim as usize)
         );
+        let canonical = temp_dir
+            .path()
+            .join("_vector_index/vec/-5/0")
+            .to_string_lossy()
+            .into_owned();
+        let outcome = builder
+            .with_index_prefix(canonical.clone())
+            .with_output_subprefix("_builds/test-build")
+            .unwrap()
+            .build()
+            .await
+            .expect("staged fresh build");
+        assert_eq!(outcome.index_prefix, canonical);
+        assert!(!outcome.new_segments.is_empty());
+        for segment in &outcome.new_segments {
+            assert!(segment.segment_filename.starts_with("_builds/test-build/"));
+            assert!(
+                std::path::Path::new(&canonical)
+                    .join(&segment.segment_filename)
+                    .is_file()
+            );
+        }
+        let header = IndexHeader::deserialize(&outcome.header).unwrap();
+        let source_store = IndexStore::new(Arc::new(LocalFileSystem::new()), canonical);
+        IvfRabitqBuilder::load(&source_store, &header, &outcome.new_segments)
+            .await
+            .expect("canonical catalog paths reopen staged objects");
         Ok(())
     }
 }
