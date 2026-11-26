@@ -167,14 +167,8 @@ impl VectorWorkerConfig {
                 bail!("vector microbatch requires bounded_consolidation")
             }
         }
-        if self.vector_gc_auto
-            && (self.table_id.is_none()
-                || self.claim_limit != 1
-                || self.microbatch.is_some())
-        {
-            bail!(
-                "automatic vector gc requires a table scope, claim_limit=1, and no microbatch admission"
-            );
+        if self.vector_gc_auto && (self.table_id.is_none() || self.claim_limit != 1) {
+            bail!("automatic vector gc requires a table scope and claim_limit=1");
         }
         if let Some(delay) = self.ready_consolidation_poll {
             if !self.bounded_consolidation
