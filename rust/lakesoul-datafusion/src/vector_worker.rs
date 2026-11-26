@@ -235,6 +235,12 @@ pub struct VectorWorkerReport {
     /// Short delay intervals that elapsed before the worker polled again.
     pub accelerated_consolidation_polls: usize,
     pub garbage: crate::vector_gc::VectorGcReport,
+    /// Automatic expired-object reclamation driven by this worker, if enabled.
+    ///
+    /// Kept separate from `garbage` so callers can tell the retention sweep from
+    /// the retirement-registry driven reclamation, and so enabling it cannot be
+    /// confused with the maintenance drain.
+    pub automatic_gc: crate::vector_gc::automatic::AutomaticVectorGcReport,
 }
 
 impl VectorWorkerReport {
@@ -314,6 +320,7 @@ impl VectorWorkerReport {
             .garbage
             .commits_deleted
             .saturating_add(other.garbage.commits_deleted);
+        self.automatic_gc.add(&other.automatic_gc);
         self.garbage.objects_deleted = self
             .garbage
             .objects_deleted
@@ -729,6 +736,10 @@ pub async fn run_vector_maintenance_worker(
                             report.objects_failed,
                         );
                     }
+                    total.add(&VectorWorkerReport {
+                        automatic_gc: report,
+                        ..Default::default()
+                    });
                 }
                 Err(error) => warn!("automatic vector-object GC pass failed: {error}"),
             }
@@ -1600,6 +1611,26 @@ mod bounded_scheduler_tests {
     }
 
     #[test]
+    /// Automatic expired-object reclamation stays opt-in and needs a single
+    /// table scope, so a daemon-wide worker cannot sweep every table.
+    #[test]
+    fn vector_gc_auto_is_opt_in_and_table_scoped() {
+        let mut config = VectorWorkerConfig::default();
+        assert!(!config.vector_gc_auto);
+        config
+            .validate()
+            .expect("default configuration stays valid");
+
+        config.vector_gc_auto = true;
+        assert!(config.validate().is_err(), "auto gc without a table scope");
+
+        config.table_id = Some("tbl".to_string());
+        config.validate().expect("table-scoped auto gc is valid");
+
+        config.claim_limit = 2;
+        assert!(config.validate().is_err(), "auto gc needs claim_limit=1");
+    }
+
     fn ready_consolidation_poll_is_opt_in_and_scope_limited() {
         let mut config = VectorWorkerConfig::default();
         assert_eq!(config.ready_consolidation_poll, None);
