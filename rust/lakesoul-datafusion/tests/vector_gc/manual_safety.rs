@@ -167,6 +167,82 @@ async fn publish_current_proven_generation(
         .expect("current proven generation");
 }
 
+/// Publish the retired generation with segment sizes that match the physical
+/// payloads written by the caller.
+///
+/// The automatic reclamation path validates the immutable catalog size, a
+/// minimum of four bytes and the SEG2 magic before deleting anything, so the
+/// shared `segment()` fixture (three opaque bytes) can never pass it.
+async fn publish_retired_generation_with_sizes(
+    client: &MetaDataClientRef,
+    info: &TableInfo,
+    partition: &str,
+    retired: &[(&str, u64)],
+) -> (String, (u64, u64), IndexSourceSnapshot) {
+    let data_path = format!("{}/{partition}/part-gc_0.vortex", info.table_path);
+    client
+        .commit_data_files(
+            &info.table_name,
+            &info.table_namespace,
+            vec![DataFileInfo {
+                partition_desc: partition.to_owned(),
+                path: data_path.clone(),
+                file_op: "add".into(),
+                size: 1,
+                file_exist_cols: "id,vec".into(),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("commit first data file");
+    let snapshot = client
+        .vector_batch_metadata(&info.table_id)
+        .await
+        .expect("read vector snapshot")
+        .expect("table snapshot");
+    let proof = IndexSourceSnapshot::capture(
+        &snapshot,
+        &[canonical_source_path(&data_path).expect("canonical source path")],
+        IndexSourceCapture {
+            partition_desc: partition.to_owned(),
+            column: "vec".into(),
+            bucket_id: 0,
+            index_epoch: 0,
+            schema_identity: "gc-test-schema".into(),
+            codebook_id: "gc-test-codebook".into(),
+            visibility_complete: true,
+        },
+    )
+    .expect("capture source proof");
+    let prefix =
+        canonical_index_prefix(&info.table_path, partition, 0, IndexKind::Vector, "vec")
+            .expect("canonical prefix");
+    let segments: Vec<VectorSegmentEntry> = retired
+        .iter()
+        .map(|(name, size)| VectorSegmentEntry {
+            file_size: *size,
+            ..segment(name)
+        })
+        .collect();
+    let commit = client
+        .vector_index_catalog()
+        .commit_with_source(
+            &prefix,
+            b"header",
+            &segments,
+            IndexSourcePublication {
+                mode: CommitMode::Rebuild,
+                expected: (0, 0),
+                mutation_head: None,
+                mutation_records: 0,
+                source: &proof,
+            },
+        )
+        .await
+        .expect("retired proven generation");
+    (prefix, (commit.generation, commit.version), proof)
+}
+
 fn local_table_path(root: &std::path::Path, label: &str) -> String {
     root.join(format!(
         "manual-gc-{label}-{}",
@@ -661,33 +737,30 @@ async fn four_shards_cross_call_pages_complete_and_reclaim_each_candidate() {
 //    including real deleted-object and deleted-byte accounting.
 // ---------------------------------------------------------------------------
 
-// FIXTURE GAP (round 48, corrected): the automatic delete path is strict by
-// design - it requires the payload to be at least four bytes, to start with the
-// SEG2 magic and to match the catalog's immutable `file_size` exactly. The
-// shared fixture publishes `file_size: 3` with opaque payloads, so the strict
-// checks reject both objects (`objects_retired=2, objects_failed=2`) while the
-// older manual sweep, which has no payload check, deletes them. Publishes here
-// must carry `file_size` equal to a `SEG2...` payload before this can pass.
-#[ignore = "fixture publishes file_size 3 with opaque payloads; needs a sized SEG2 publish helper"]
+// The automatic reclamation path validates the immutable catalog size, a
+// minimum of four bytes and the SEG2 magic before deleting, so this fixture
+// publishes SEG2 payloads whose size matches the catalog declaration.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn automatic_gc_reclaims_retired_objects_and_bytes() {
+    const RETIRED: [(&str, u64); 2] =
+        [(LEGAL_DEAD, 8), ("cluster_0000_0004_auto.seg", 8)];
+
     let client = Arc::new(MetaDataClient::from_env().await.expect("metadata client"));
     let root = tempfile::tempdir().expect("temp fixture root");
     let table_path = local_table_path(root.path(), "auto");
-    // Same grace as the manual sweep fixture: superseded rows are aged
-    // explicitly, so the pass admits them without waiting for wall-clock grace.
     let properties = balanced_properties(300);
     let info = create_table_with_properties(&client, table_path, properties).await;
 
-    let retired = [LEGAL_DEAD, "cluster_0000_0004_auto.seg"];
-    let (prefix, _retired_commit, old_expected, proof) =
-        publish_first_proven_generation(&client, &info, "p=0", &retired).await;
-    // Publishing the next generation retires the first one once its rows age.
+    let names: Vec<&str> = RETIRED.iter().map(|(name, _)| *name).collect();
+    let (prefix, old_expected, proof) =
+        publish_retired_generation_with_sizes(&client, &info, "p=0", &RETIRED).await;
     publish_current_proven_generation(&client, &prefix, old_expected, &proof).await;
 
     let mut written = Vec::new();
-    for name in [LEGAL_DEAD, "cluster_0000_0004_auto.seg"] {
-        written.push(write_object(&prefix, name, b"auto-retired", Some(OLD_AGE)));
+    for (name, size) in RETIRED {
+        let mut payload = b"SEG2data".to_vec();
+        payload.truncate(size as usize);
+        written.push(write_object(&prefix, name, &payload, Some(OLD_AGE)));
     }
     supersede_old_generations(&client, &prefix).await;
 
@@ -703,19 +776,13 @@ async fn automatic_gc_reclaims_retired_objects_and_bytes() {
     .await
     .expect("automatic vector gc pass");
 
-    assert!(
-        report.shards_visited >= 1,
-        "the automatic pass must reach the vector shard: {report:?}"
-    );
-    assert!(
-        report.objects_deleted > 0,
-        "the automatic pass must delete retired objects: {report:?}"
-    );
-    assert!(
-        report.bytes_deleted > 0,
-        "the automatic pass must account the reclaimed bytes: {report:?}"
-    );
+    // Keep the measured counters in the test log as the reclamation receipt.
+    println!("AUTOMATIC_GC_REPORT {report:?}");
+    assert!(report.shards_visited >= 1, "{report:?}");
     assert_eq!(report.objects_failed, 0, "{report:?}");
+    assert_eq!(report.objects_retired, names.len() as usize, "{report:?}");
+    assert!(report.objects_deleted > 0, "{report:?}");
+    assert!(report.bytes_deleted > 0, "{report:?}");
     for path in &written {
         assert!(
             !object_exists(path),
