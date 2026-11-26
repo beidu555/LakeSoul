@@ -9,12 +9,13 @@
 use futures::future::Future;
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use super::batch::{
     BatchClusterSource, ClusterView, cancelled_error, is_cancelled, search_source_batch,
+    search_source_batch_excluding,
 };
 use super::{
     BatchSearchDiagnostics, BatchSearchOptions, BatchSearchOutput, InvalidMask,
@@ -22,6 +23,7 @@ use super::{
 };
 use crate::rabitq::RabitqError;
 use crate::rabitq::ivf::cluster::ClusterData;
+use crate::rabitq::key::IndexKey;
 use crate::rabitq::mutation::MutationState;
 use crate::rabitq::segment::{
     IndexHeader, IndexStore, SegmentEntry, group_by_cluster, read_segment_centroid,
@@ -212,6 +214,16 @@ impl LazyIvfIndex {
         self.selector.cluster_count()
     }
 
+    pub(super) fn exclusion_row_limit(&self, position: usize) -> Option<usize> {
+        let cid = self.cluster_ids.get(position)?;
+        self.segments
+            .get(cid)?
+            .iter()
+            .try_fold(0usize, |total, entry| {
+                total.checked_add(usize::try_from(entry.num_vectors).ok()?)
+            })
+    }
+
     /// Resident selector/metadata footprint; payloads use the shared cache.
     pub fn memory_bytes(&self) -> usize {
         self.selector.memory_bytes()
@@ -380,6 +392,50 @@ impl LazyIvfIndex {
                 parallelism,
                 ..Default::default()
             },
+        )
+        .results
+    }
+
+    /// Search with request-local exclusions without modifying cached payloads
+    /// or their durable mutation masks.
+    pub fn search_batch_excluding(
+        &self,
+        queries: &[&[f32]],
+        top_k: usize,
+        nprobe: usize,
+        parallelism: usize,
+        excluded: &HashSet<IndexKey>,
+    ) -> Vec<Result<Vec<SearchResult>, RabitqError>> {
+        search_source_batch_excluding(
+            self,
+            queries,
+            SearchParams::new(top_k, nprobe),
+            &BatchSearchOptions {
+                parallelism,
+                ..Default::default()
+            },
+            Some(excluded),
+        )
+        .results
+    }
+
+    pub fn search_batch_excluding_controlled(
+        &self,
+        queries: &[&[f32]],
+        params: SearchParams,
+        excluded: &HashSet<IndexKey>,
+        cancel: Arc<AtomicBool>,
+    ) -> Vec<Result<Vec<SearchResult>, RabitqError>> {
+        search_source_batch_excluding(
+            self,
+            queries,
+            params,
+            &BatchSearchOptions {
+                parallelism: params.parallelism,
+                cancellation: Some(cancel),
+                ..Default::default()
+            },
+            Some(excluded),
         )
         .results
     }
