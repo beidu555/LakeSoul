@@ -1591,14 +1591,17 @@ mod bounded_scheduler_tests {
     fn poll_millis_is_bounded_and_optional() {
         let mut config = VectorWorkerConfig::default();
         assert!(config.validate().is_ok());
-        for millis in [99u64, 3_600_001] {
+        // The documented CLI contract for --poll-millis is 20..=3600000, so 19
+        // (not 99) is the out-of-range case; the lower bound keeps sub-100 ms
+        // cadence available for write bursts.
+        for millis in [19u64, 3_600_001] {
             config.poll_interval_millis = Some(millis);
             assert!(
                 config.validate().is_err(),
                 "poll_interval_millis={millis} must be rejected"
             );
         }
-        for millis in [100u64, 200, 3_600_000] {
+        for millis in [20u64, 100, 200, 3_600_000] {
             config.poll_interval_millis = Some(millis);
             assert!(config.validate().is_ok());
         }
