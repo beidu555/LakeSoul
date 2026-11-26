@@ -837,6 +837,7 @@ impl LoadedShard {
         parallelism: usize,
         cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> IoResult<Vec<Vec<VectorHit>>> {
+        let phase = std::time::Instant::now();
         let results = match self.kind.as_ref() {
             LoadedShardKind::Eager(inner) if uses_direct_eager_probe(queries.len()) => {
                 // An empty exclusion set keeps every durable-live row while
@@ -859,6 +860,17 @@ impl LoadedShard {
                 inner.search_batch_controlled(queries, top_k, nprobe, parallelism, cancel)
             }
         };
+        if std::env::var_os("LAKESOUL_VECTOR_QUERY_TIMING").is_some() {
+            println!(
+                "VECTOR_QUERY_KERNEL lazy={} queries={} top_k={} nprobe={} parallelism={} ms={}",
+                matches!(self.kind.as_ref(), LoadedShardKind::Lazy(_)),
+                queries.len(),
+                top_k,
+                nprobe,
+                parallelism,
+                phase.elapsed().as_millis(),
+            );
+        }
         results
             .into_iter()
             .map(|result| {
