@@ -33,6 +33,152 @@ const MAX_MICROBATCH_CANDIDATES: usize = 256;
 const VECTOR_ACTION_BITS: i32 = 0b0110;
 const MAX_CONSECUTIVE_READY_POLLS: usize = 3;
 
+/// Fixed number of encoded runs combined in one bounded catalog publication.
+///
+/// This used to be the `--consolidation-runs-per-publication` flag. The flag is
+/// gone from the CLI because the measurement picked the value for us: 2 -> 4 cut
+/// the maintenance window from 78.7 s to 52.1 s (3x3 interleaved, 1008 -> 760
+/// segments, publication count 996 -> 510, ANN 0.975 unchanged), while 8 and 16
+/// changed the publication count by zero. The online profile defers
+/// consolidation, so this value only takes effect in the maintenance window.
+pub const CONSOLIDATION_RUNS_PER_PUBLICATION: usize = 4;
+
+/// The two automatic-compaction profiles exposed by the maintenance binary.
+///
+/// A profile collapses the per-flag compaction surface into the two operating
+/// windows the measurements support. Passing the advanced flag explicitly still
+/// overrides the preset; omitting `--profile` applies no preset at all so the
+/// previous flag-driven configuration stays available unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum AutoCompactionProfile {
+    /// Online write window: 50 ms poll, highest catch-up priority, consolidation
+    /// deferred and lagging publications throttled.
+    Online,
+    /// Maintenance window: 20 ms poll, bounded + watermark consolidation, and
+    /// catch-up forced back on.
+    Maintenance,
+}
+
+/// Settings one profile supplies before explicit advanced flags are applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoCompactionPreset {
+    pub poll_interval_millis: u64,
+    pub bounded_consolidation: bool,
+    pub watermark_consolidation: bool,
+    pub max_segments_per_cluster: usize,
+    pub vector_gc_auto: bool,
+}
+
+impl AutoCompactionProfile {
+    /// Expand the profile to the measured values for its window.
+    pub const fn preset(self) -> AutoCompactionPreset {
+        match self {
+            // 20 ms polls made the online drain 11.4% worse (publication
+            // contention), so the online window keeps 50 ms.
+            Self::Online => AutoCompactionPreset {
+                poll_interval_millis: 50,
+                bounded_consolidation: false,
+                watermark_consolidation: false,
+                max_segments_per_cluster: 8,
+                // Automatic expired-object reclamation stays opt-in.
+                vector_gc_auto: false,
+            },
+            // 50 -> 20 ms cut the maintenance window by 28.6%-33.0%; target 2
+            // creates the measured real debt (1008 segments) that converges to
+            // 760. No consolidation budget is preset here: those limits stay the
+            // `VectorConsolidationBudget::default()` constants.
+            Self::Maintenance => AutoCompactionPreset {
+                poll_interval_millis: 20,
+                bounded_consolidation: true,
+                watermark_consolidation: true,
+                max_segments_per_cluster: 2,
+                vector_gc_auto: false,
+            },
+        }
+    }
+
+    /// Catch-up switches the binary exports once at startup, before any worker
+    /// thread exists.
+    ///
+    /// The catch-up, publication and consolidation readers look these up through
+    /// `std::env` on worker threads, so a profile writes all four keys instead
+    /// of relying on ambient values: the online window defers consolidation
+    /// (merging in the shared lane pushed the drain to 55-79 s) and throttles the
+    /// lagging publication path measured to regress the write tail, while the
+    /// maintenance window forces catch-up back on. `SKIP_OVER_BUDGET` stays on in
+    /// both windows (idle tail 764.7 -> 363.6 ms).
+    pub const fn catchup_environment(self) -> [(&'static str, &'static str); 4] {
+        match self {
+            Self::Online => [
+                ("LAKESOUL_VECTOR_DEFER_CONSOLIDATION", "1"),
+                ("LAKESOUL_VECTOR_LAGGING_PUBLICATION", "1"),
+                ("LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS", "1000"),
+                ("LAKESOUL_VECTOR_CONSOLIDATION_SKIP_OVER_BUDGET", "1"),
+            ],
+            Self::Maintenance => [
+                ("LAKESOUL_VECTOR_DEFER_CONSOLIDATION", "0"),
+                ("LAKESOUL_VECTOR_LAGGING_PUBLICATION", "0"),
+                ("LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS", "0"),
+                ("LAKESOUL_VECTOR_CONSOLIDATION_SKIP_OVER_BUDGET", "1"),
+            ],
+        }
+    }
+}
+
+/// Advanced settings that stay overridable under a profile.
+///
+/// `None` means the operator did not pass the flag, so the profile preset (or
+/// the caller's base configuration) applies. Explicit values always win,
+/// including `Some(false)` to turn a preset-on switch off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutoCompactionOverrides {
+    pub poll_interval_millis: Option<u64>,
+    pub bounded_consolidation: Option<bool>,
+    pub watermark_consolidation: Option<bool>,
+    pub max_segments_per_cluster: Option<usize>,
+    pub vector_gc_auto: Option<bool>,
+}
+
+/// Apply an optional profile preset, then every explicitly passed advanced
+/// setting, and validate the result.
+///
+/// With no profile and no overrides the configuration equals `base`, so the
+/// pre-profile defaults stay available. `base` carries the knobs no profile owns
+/// (queue limits, microbatch policy, table scope) plus the two collapsed knobs,
+/// which the binary fixes to their measured internal values.
+pub fn resolve_auto_compaction_config(
+    profile: Option<AutoCompactionProfile>,
+    overrides: AutoCompactionOverrides,
+    base: VectorWorkerConfig,
+) -> crate::Result<VectorWorkerConfig> {
+    let mut config = base;
+    if let Some(profile) = profile {
+        let preset = profile.preset();
+        config.poll_interval_millis = Some(preset.poll_interval_millis);
+        config.bounded_consolidation = preset.bounded_consolidation;
+        config.watermark_consolidation = preset.watermark_consolidation;
+        config.max_segments_per_cluster = preset.max_segments_per_cluster;
+        config.vector_gc_auto = preset.vector_gc_auto;
+    }
+    if let Some(poll_interval_millis) = overrides.poll_interval_millis {
+        config.poll_interval_millis = Some(poll_interval_millis);
+    }
+    if let Some(bounded_consolidation) = overrides.bounded_consolidation {
+        config.bounded_consolidation = bounded_consolidation;
+    }
+    if let Some(watermark_consolidation) = overrides.watermark_consolidation {
+        config.watermark_consolidation = watermark_consolidation;
+    }
+    if let Some(max_segments_per_cluster) = overrides.max_segments_per_cluster {
+        config.max_segments_per_cluster = max_segments_per_cluster;
+    }
+    if let Some(vector_gc_auto) = overrides.vector_gc_auto {
+        config.vector_gc_auto = vector_gc_auto;
+    }
+    config.validate()?;
+    Ok(config)
+}
+
 fn vector_actions() -> MaintenanceActions {
     MaintenanceActions::INDEX_CATCHUP | MaintenanceActions::CONSOLIDATE
 }
@@ -1927,5 +2073,169 @@ mod bounded_scheduler_tests {
         assert!(config.validate().is_err());
         config.max_segments_per_cluster = 2;
         assert!(config.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod auto_compaction_profile_tests {
+    use super::*;
+
+    fn resolve(
+        profile: Option<AutoCompactionProfile>,
+        overrides: AutoCompactionOverrides,
+    ) -> crate::Result<VectorWorkerConfig> {
+        resolve_auto_compaction_config(profile, overrides, VectorWorkerConfig::default())
+    }
+
+    #[test]
+    fn online_profile_expands_to_the_measured_online_window() {
+        let config = resolve(
+            Some(AutoCompactionProfile::Online),
+            AutoCompactionOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(config.poll_interval_millis, Some(50));
+        assert_eq!(config.poll_interval(), Duration::from_millis(50));
+        assert!(!config.bounded_consolidation);
+        assert!(!config.watermark_consolidation);
+        assert_eq!(config.max_segments_per_cluster, 8);
+        assert!(!config.vector_gc_auto);
+    }
+
+    #[test]
+    fn maintenance_profile_expands_to_the_measured_maintenance_window() {
+        let config = resolve(
+            Some(AutoCompactionProfile::Maintenance),
+            AutoCompactionOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(config.poll_interval_millis, Some(20));
+        assert_eq!(config.poll_interval(), Duration::from_millis(20));
+        assert!(config.bounded_consolidation);
+        assert!(config.watermark_consolidation);
+        assert_eq!(config.max_segments_per_cluster, 2);
+        assert!(!config.vector_gc_auto);
+    }
+
+    #[test]
+    fn explicit_advanced_flags_override_the_profile_preset() {
+        let overrides = AutoCompactionOverrides {
+            poll_interval_millis: Some(200),
+            bounded_consolidation: Some(true),
+            watermark_consolidation: Some(false),
+            max_segments_per_cluster: Some(4),
+            vector_gc_auto: None,
+        };
+        let online = resolve(Some(AutoCompactionProfile::Online), overrides).unwrap();
+        assert_eq!(online.poll_interval_millis, Some(200));
+        assert!(online.bounded_consolidation);
+        assert!(!online.watermark_consolidation);
+        assert_eq!(online.max_segments_per_cluster, 4);
+
+        // A preset-on switch can be turned off explicitly, as long as the
+        // remaining configuration stays valid.
+        let maintenance = resolve(
+            Some(AutoCompactionProfile::Maintenance),
+            AutoCompactionOverrides {
+                bounded_consolidation: Some(false),
+                watermark_consolidation: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!maintenance.bounded_consolidation);
+        assert!(!maintenance.watermark_consolidation);
+        // Values the operator did not override keep the profile preset.
+        assert_eq!(maintenance.poll_interval_millis, Some(20));
+        assert_eq!(maintenance.max_segments_per_cluster, 2);
+    }
+
+    #[test]
+    fn advanced_overrides_apply_without_a_profile() {
+        let config = resolve(
+            None,
+            AutoCompactionOverrides {
+                poll_interval_millis: Some(200),
+                bounded_consolidation: Some(true),
+                max_segments_per_cluster: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(config.poll_interval_millis, Some(200));
+        assert!(config.bounded_consolidation);
+        assert_eq!(config.max_segments_per_cluster, 3);
+        // Settings without a profile and without an override stay untouched.
+        assert_eq!(config.poll_interval_seconds, 5);
+        assert!(!config.watermark_consolidation);
+    }
+
+    #[test]
+    fn omitted_profile_keeps_the_current_default_configuration() {
+        let config = resolve(None, AutoCompactionOverrides::default()).unwrap();
+        assert_eq!(config.table_id, None);
+        assert_eq!(config.claim_limit, 1);
+        assert_eq!(config.lease_ttl, Duration::from_secs(120));
+        assert_eq!(config.poll_interval_seconds, 5);
+        assert_eq!(config.poll_interval(), Duration::from_secs(5));
+        assert_eq!(config.poll_interval_millis, None);
+        assert_eq!(config.max_segments_per_cluster, 8);
+        assert!(!config.bounded_consolidation);
+        assert_eq!(config.consolidation_runs_per_publication, 1);
+        assert!(!config.aggregate_run_budget);
+        assert!(config.microbatch.is_none());
+        assert!(!config.microbatch_bounded_suffix);
+        assert!(!config.watermark_consolidation);
+        assert_eq!(config.ready_consolidation_poll, None);
+        assert!(!config.vector_gc_auto);
+    }
+
+    #[test]
+    fn maintenance_profile_satisfies_advanced_switch_prerequisites() {
+        let mut base = VectorWorkerConfig::default();
+        base.microbatch = Some(VectorMicrobatchPolicy {
+            min_rows: Some(256),
+            min_bytes: None,
+            max_wait: Duration::from_millis(1000),
+        });
+        assert!(
+            resolve_auto_compaction_config(
+                Some(AutoCompactionProfile::Online),
+                AutoCompactionOverrides::default(),
+                base.clone(),
+            )
+            .is_err(),
+            "the online profile does not enable bounded consolidation"
+        );
+        let maintenance = resolve_auto_compaction_config(
+            Some(AutoCompactionProfile::Maintenance),
+            AutoCompactionOverrides::default(),
+            base,
+        )
+        .unwrap();
+        assert!(maintenance.bounded_consolidation);
+        assert!(maintenance.microbatch.is_some());
+    }
+
+    #[test]
+    fn profiles_export_the_catchup_switches_at_startup() {
+        assert_eq!(
+            AutoCompactionProfile::Online.catchup_environment(),
+            [
+                ("LAKESOUL_VECTOR_DEFER_CONSOLIDATION", "1"),
+                ("LAKESOUL_VECTOR_LAGGING_PUBLICATION", "1"),
+                ("LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS", "1000"),
+                ("LAKESOUL_VECTOR_CONSOLIDATION_SKIP_OVER_BUDGET", "1"),
+            ]
+        );
+        assert_eq!(
+            AutoCompactionProfile::Maintenance.catchup_environment(),
+            [
+                ("LAKESOUL_VECTOR_DEFER_CONSOLIDATION", "0"),
+                ("LAKESOUL_VECTOR_LAGGING_PUBLICATION", "0"),
+                ("LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS", "0"),
+                ("LAKESOUL_VECTOR_CONSOLIDATION_SKIP_OVER_BUDGET", "1"),
+            ]
+        );
     }
 }
