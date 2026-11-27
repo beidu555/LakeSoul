@@ -12,17 +12,31 @@ use clap::Parser;
 use lakesoul_datafusion::MetaDataClient;
 use lakesoul_datafusion::vector_maintenance::vector_maintenance_stats;
 use lakesoul_datafusion::vector_worker::{
-    VectorWorkerConfig, run_vector_maintenance_once, run_vector_maintenance_worker,
+    AutoCompactionOverrides, AutoCompactionProfile, CONSOLIDATION_RUNS_PER_PUBLICATION,
+    VectorWorkerConfig, resolve_auto_compaction_config, run_vector_maintenance_once,
+    run_vector_maintenance_worker,
 };
 use lakesoul_metadata::maintenance::{
     MaintenanceActions, MaintenanceRequest, VectorMicrobatchPolicy,
 };
+
+/// Previous default for `--max-segments-per-cluster`. Kept as the base value so
+/// a missing profile and missing advanced flag resolve to the old behaviour.
+const DEFAULT_MAX_SEGMENTS_PER_CLUSTER: usize = 8;
 
 #[derive(Debug, Parser)]
 #[command(
     about = "Run durable balanced-vector maintenance from the primary metadata queue"
 )]
 struct Args {
+    /// Automatic-compaction profile: `online` (50 ms poll, catch-up only,
+    /// consolidation deferred) or `maintenance` (20 ms poll, bounded + watermark
+    /// consolidation, catch-up forced on).
+    ///
+    /// Omit it to keep the explicit per-flag configuration; pass an advanced
+    /// flag to override a single preset value.
+    #[arg(long, value_enum, value_name = "online|maintenance")]
+    profile: Option<AutoCompactionProfile>,
     /// Reconcile and process one bounded claim batch, then exit.
     #[arg(long)]
     once: bool,
@@ -63,51 +77,60 @@ struct Args {
     /// Maximum object entries scanned per shard page (1..=4096).
     #[arg(long, requires = "gc_vector_index_pages", default_value_t = 256, value_parser = clap::value_parser!(u16).range(1..=4096))]
     gc_page_objects: u16,
-    #[arg(long, default_value_t = 1)]
+    // ----------------------------------------------------------------------
+    // Advanced per-knob overrides. Hidden from the default --help: the
+    // supported interface is --profile=online|maintenance, and these stay for
+    // A/B runs and rollback. Omitted => the profile preset (or the previous
+    // default when no profile is given).
+    //
+    // The per-claim consolidation budget knobs (max_shards=8, max_runs=4,
+    // max_attempts_per_shard=2, max_segments=4096, max_metadata_bytes=4 MiB,
+    // max_duration=20 s) were never CLI flags; they remain the
+    // `VectorConsolidationBudget::default()` constants so a profile cannot widen
+    // the admission budget.
+    // ----------------------------------------------------------------------
+    #[arg(long, hide = true, default_value_t = 1)]
     claim_limit: usize,
-    #[arg(long, default_value_t = 120)]
+    #[arg(long, hide = true, default_value_t = 120)]
     lease_seconds: u64,
-    #[arg(long, default_value_t = 5)]
+    #[arg(long, hide = true, default_value_t = 5)]
     poll_seconds: u64,
-    /// Optional sub-second poll interval (20..=3600000 ms); overrides
-    /// --poll-seconds when set. A write burst can outrun a 100 ms cadence by an
-    /// order of magnitude, which pushes the whole backlog into the drain window.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(20..=3_600_000))]
+    /// Advanced: optional sub-second poll interval (20..=3600000 ms); overrides
+    /// --poll-seconds and the profile cadence when set.
+    #[arg(long, hide = true, value_parser = clap::value_parser!(u64).range(20..=3_600_000))]
     poll_millis: Option<u64>,
-    #[arg(long, default_value_t = 8)]
-    max_segments_per_cluster: usize,
-    /// Opt in only after every vector reader/builder uses exact-CID read pins.
-    #[arg(long)]
-    bounded_consolidation: bool,
-    /// Encoded runs per bounded catalog publication; claim resource limits remain fixed.
-    #[arg(long, default_value_t = 1)]
-    consolidation_runs_per_publication: usize,
-    /// Share row and byte budgets across runs in a bounded publication.
-    #[arg(long, requires = "bounded_consolidation")]
-    aggregate_run_budget: bool,
-    /// Merge automatically from real shard watermarks (segments/bytes/mutations)
-    /// with larger bounded passes while a backlog remains. Off by default.
-    #[arg(long, requires = "bounded_consolidation")]
-    watermark_consolidation: bool,
-    #[arg(long, requires = "bounded_consolidation")]
+    /// Advanced: per-cluster delta-run target; overrides the profile preset.
+    #[arg(long, hide = true)]
+    max_segments_per_cluster: Option<usize>,
+    /// Advanced: force bounded vector consolidation on or off
+    /// (`--bounded-consolidation=false` disables it under a profile).
+    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    bounded_consolidation: Option<bool>,
+    /// Advanced: force real-watermark consolidation on or off; needs bounded
+    /// consolidation (the maintenance profile preset enables it).
+    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    watermark_consolidation: Option<bool>,
+    #[arg(long, hide = true)]
     microbatch: bool,
     /// Estimate only proved local append files for one vector partition at a time.
-    #[arg(long, requires = "microbatch")]
+    #[arg(long, hide = true, requires = "microbatch")]
     microbatch_bounded_suffix: bool,
     /// Minimum pending input rows; omit to disable the row threshold.
-    #[arg(long, requires = "microbatch", value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, hide = true, requires = "microbatch", value_parser = clap::value_parser!(u64).range(1..))]
     microbatch_min_rows: Option<u64>,
     /// Minimum pending stored file bytes; omit to disable the byte threshold.
-    #[arg(long, requires = "microbatch", value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, hide = true, requires = "microbatch", value_parser = clap::value_parser!(u64).range(1..))]
     microbatch_min_bytes: Option<u64>,
     /// Maximum eligibility wait in milliseconds; defaults to 1000 when enabled.
-    #[arg(long, requires = "microbatch", value_parser = clap::value_parser!(u64).range(1..=60_000))]
+    #[arg(long, hide = true, requires = "microbatch", value_parser = clap::value_parser!(u64).range(1..=60_000))]
     microbatch_max_wait_ms: Option<u64>,
-    /// Drive automatic expired-vector-object reclamation from this worker.
-    #[arg(long, requires_all = ["table_id"], conflicts_with = "once")]
-    vector_gc_auto: bool,
-    /// Short poll delay after a productive claim leaves consolidation-only debt.
-    #[arg(long, requires_all = ["bounded_consolidation", "table_id"], conflicts_with = "once", value_parser = clap::value_parser!(u64).range(100..=1000))]
+    /// Advanced: drive automatic expired-vector-object reclamation from this
+    /// worker (requires a table scope and claim_limit=1).
+    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", conflicts_with = "once")]
+    vector_gc_auto: Option<bool>,
+    /// Advanced: short poll delay after a productive claim leaves
+    /// consolidation-only debt.
+    #[arg(long, hide = true, conflicts_with = "once", value_parser = clap::value_parser!(u64).range(100..=1000))]
     ready_consolidation_poll_ms: Option<u64>,
     /// JSON object of native object-store options. Contents are never logged.
     #[arg(long, value_name = "FILE")]
@@ -122,19 +145,105 @@ impl Args {
             max_wait: Duration::from_millis(self.microbatch_max_wait_ms.unwrap_or(1000)),
         })
     }
+
+    /// Advanced settings the operator actually passed; `None` keeps the profile
+    /// preset (or the base configuration when no profile is given).
+    fn advanced_overrides(&self) -> AutoCompactionOverrides {
+        AutoCompactionOverrides {
+            poll_interval_millis: self.poll_millis,
+            bounded_consolidation: self.bounded_consolidation,
+            watermark_consolidation: self.watermark_consolidation,
+            max_segments_per_cluster: self.max_segments_per_cluster,
+            vector_gc_auto: self.vector_gc_auto,
+        }
+    }
+
+    /// Configuration carrying the CLI defaults for every setting no profile
+    /// owns. The two collapsed knobs are fixed here instead of being flags.
+    fn base_config(&self) -> VectorWorkerConfig {
+        VectorWorkerConfig {
+            table_id: self.table_id.clone(),
+            claim_limit: self.claim_limit,
+            lease_ttl: Duration::from_secs(self.lease_seconds),
+            poll_interval_seconds: self.poll_seconds,
+            poll_interval_millis: None,
+            max_segments_per_cluster: DEFAULT_MAX_SEGMENTS_PER_CLUSTER,
+            bounded_consolidation: false,
+            // Collapsed from the CLI: 2 -> 4 cut the maintenance window from
+            // 78.7 s to 52.1 s, while 8 and 16 changed the publication count by
+            // zero. The measurement picks the value, not the operator.
+            consolidation_runs_per_publication: CONSOLIDATION_RUNS_PER_PUBLICATION,
+            // Collapsed from the CLI: sharing one row/byte budget across runs
+            // never shipped as a default and stays off.
+            aggregate_run_budget: false,
+            microbatch: self.microbatch_policy(),
+            microbatch_bounded_suffix: self.microbatch_bounded_suffix,
+            watermark_consolidation: false,
+            ready_consolidation_poll: self
+                .ready_consolidation_poll_ms
+                .map(Duration::from_millis),
+            vector_gc_auto: false,
+        }
+    }
+
+    fn resolve_config(&self) -> Result<VectorWorkerConfig, rootcause::Report> {
+        resolve_auto_compaction_config(
+            self.profile,
+            self.advanced_overrides(),
+            self.base_config(),
+        )
+    }
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
-    if let Err(error) = run().await {
+fn main() {
+    if let Err(error) = run() {
         eprintln!("vector maintenance failed: {error}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<(), rootcause::Report> {
+fn run() -> Result<(), rootcause::Report> {
     let args = Args::parse();
-    let microbatch = args.microbatch_policy();
+    let config = args.resolve_config()?;
+    install_profile_environment(args.profile);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            rootcause::report!("failed to start the tokio runtime: {error}")
+        })?;
+    runtime.block_on(run_async(args, config))
+}
+
+/// Export a profile's catch-up switches before the process spawns any thread.
+///
+/// The catch-up, publication and consolidation readers call `std::env::var`
+/// lazily from worker threads, so the values must be installed while the process
+/// is still single-threaded; plumbing them through the layers below would change
+/// `lakesoul-metadata` and `lakesoul-vector` signatures for a configuration
+/// detail. `std::env::set_var` is unsafe in edition 2024 because a concurrent
+/// reader would be unsound, hence the single `unsafe` block.
+fn install_profile_environment(profile: Option<AutoCompactionProfile>) {
+    let Some(profile) = profile else {
+        // No profile: keep the ambient variables and the previous env-driven
+        // behaviour untouched.
+        return;
+    };
+    // SAFETY: `run` is still single-threaded here. The Tokio runtime is built
+    // only after this call, so no worker thread exists yet and no other thread
+    // can read or write the process environment concurrently.
+    unsafe {
+        for (name, value) in profile.catchup_environment() {
+            std::env::set_var(name, value);
+        }
+    }
+}
+
+async fn run_async(
+    args: Args,
+    config: VectorWorkerConfig,
+) -> Result<(), rootcause::Report> {
     let owner = args.owner.unwrap_or_else(|| {
         format!(
             "vector-worker-{}-{}",
@@ -146,24 +255,6 @@ async fn run() -> Result<(), rootcause::Report> {
         serde_json::from_slice(&tokio::fs::read(path).await?)?
     } else {
         HashMap::new()
-    };
-    let config = VectorWorkerConfig {
-        table_id: args.table_id.clone(),
-        vector_gc_auto: args.vector_gc_auto,
-        claim_limit: args.claim_limit,
-        lease_ttl: Duration::from_secs(args.lease_seconds),
-        poll_interval_seconds: args.poll_seconds,
-        poll_interval_millis: args.poll_millis,
-        max_segments_per_cluster: args.max_segments_per_cluster,
-        bounded_consolidation: args.bounded_consolidation,
-        consolidation_runs_per_publication: args.consolidation_runs_per_publication,
-        aggregate_run_budget: args.aggregate_run_budget,
-        watermark_consolidation: args.watermark_consolidation,
-        microbatch,
-        microbatch_bounded_suffix: args.microbatch_bounded_suffix,
-        ready_consolidation_poll: args
-            .ready_consolidation_poll_ms
-            .map(Duration::from_millis),
     };
     let client = Arc::new(MetaDataClient::from_env().await?);
     if args.stats {
@@ -315,6 +406,7 @@ async fn run() -> Result<(), rootcause::Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
     fn vector_gc_is_explicit_bounded_and_requires_apply_and_cursor() {
@@ -410,6 +502,151 @@ mod tests {
     }
 
     #[test]
+    fn profile_parsing_accepts_the_two_profiles_and_rejects_unknown_values() {
+        assert_eq!(
+            Args::try_parse_from(["worker", "--profile=online"])
+                .unwrap()
+                .profile,
+            Some(AutoCompactionProfile::Online)
+        );
+        assert_eq!(
+            Args::try_parse_from(["worker", "--profile", "maintenance"])
+                .unwrap()
+                .profile,
+            Some(AutoCompactionProfile::Maintenance)
+        );
+        assert_eq!(
+            Args::try_parse_from(["worker"]).unwrap().profile,
+            None,
+            "no profile means no preset"
+        );
+        let error = Args::try_parse_from(["worker", "--profile=offline"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn profile_expansion_applies_to_the_resolved_worker_config() {
+        let online = Args::try_parse_from(["worker", "--profile=online"])
+            .unwrap()
+            .resolve_config()
+            .unwrap();
+        assert_eq!(online.poll_interval(), Duration::from_millis(50));
+        assert!(!online.bounded_consolidation);
+        assert!(!online.watermark_consolidation);
+        assert_eq!(online.max_segments_per_cluster, 8);
+        assert!(!online.vector_gc_auto);
+
+        let maintenance = Args::try_parse_from(["worker", "--profile=maintenance"])
+            .unwrap()
+            .resolve_config()
+            .unwrap();
+        assert_eq!(maintenance.poll_interval(), Duration::from_millis(20));
+        assert!(maintenance.bounded_consolidation);
+        assert!(maintenance.watermark_consolidation);
+        assert_eq!(maintenance.max_segments_per_cluster, 2);
+        assert!(!maintenance.vector_gc_auto);
+    }
+
+    #[test]
+    fn explicit_advanced_flags_override_the_cli_profile() {
+        let config = Args::try_parse_from([
+            "worker",
+            "--profile=online",
+            "--poll-millis",
+            "200",
+            "--max-segments-per-cluster",
+            "4",
+            "--bounded-consolidation",
+        ])
+        .unwrap()
+        .resolve_config()
+        .unwrap();
+        assert_eq!(config.poll_interval(), Duration::from_millis(200));
+        assert_eq!(config.max_segments_per_cluster, 4);
+        assert!(config.bounded_consolidation);
+        // Settings without an explicit override keep the profile value.
+        assert!(!config.watermark_consolidation);
+
+        // The optional-value form can turn a preset-on switch off.
+        let disabled = Args::try_parse_from([
+            "worker",
+            "--profile=maintenance",
+            "--bounded-consolidation=false",
+            "--watermark-consolidation=false",
+        ])
+        .unwrap()
+        .resolve_config()
+        .unwrap();
+        assert!(!disabled.bounded_consolidation);
+        assert!(!disabled.watermark_consolidation);
+        assert_eq!(disabled.poll_interval(), Duration::from_millis(20));
+
+        // The GC switch is preset off and can be turned on explicitly.
+        let gc = Args::try_parse_from([
+            "worker",
+            "--profile=online",
+            "--table-id",
+            "table_a",
+            "--vector-gc-auto",
+        ])
+        .unwrap()
+        .resolve_config()
+        .unwrap();
+        assert!(gc.vector_gc_auto);
+    }
+
+    #[test]
+    fn omitted_profile_keeps_the_previous_cli_defaults() {
+        let parsed = Args::try_parse_from(["worker"]).unwrap();
+        let config = parsed.resolve_config().unwrap();
+        assert_eq!(config.table_id, None);
+        assert_eq!(config.claim_limit, 1);
+        assert_eq!(config.lease_ttl, Duration::from_secs(120));
+        assert_eq!(config.poll_interval_seconds, 5);
+        assert_eq!(config.poll_interval(), Duration::from_secs(5));
+        assert_eq!(config.poll_interval_millis, None);
+        assert_eq!(config.max_segments_per_cluster, 8);
+        assert!(!config.bounded_consolidation);
+        assert!(!config.watermark_consolidation);
+        assert!(!config.vector_gc_auto);
+        assert!(config.microbatch.is_none());
+        assert!(!config.microbatch_bounded_suffix);
+        assert_eq!(config.ready_consolidation_poll, None);
+        // The two collapsed knobs are fixed in code and no longer flags.
+        assert_eq!(
+            config.consolidation_runs_per_publication,
+            CONSOLIDATION_RUNS_PER_PUBLICATION
+        );
+        assert_eq!(config.consolidation_runs_per_publication, 4);
+        assert!(!config.aggregate_run_budget);
+        assert!(
+            Args::try_parse_from(["worker", "--consolidation-runs-per-publication", "2"])
+                .is_err()
+        );
+        assert!(Args::try_parse_from(["worker", "--aggregate-run-budget"]).is_err());
+    }
+
+    #[test]
+    fn help_exposes_the_profile_surface_and_hides_advanced_knobs() {
+        let help = Args::command().render_help().to_string();
+        assert!(help.contains("--profile <online|maintenance>"), "{help}");
+        for advanced in [
+            "--bounded-consolidation",
+            "--watermark-consolidation",
+            "--poll-millis",
+            "--max-segments-per-cluster",
+            "--vector-gc-auto",
+            "--ready-consolidation-poll-ms",
+            "--microbatch",
+        ] {
+            assert!(
+                !help.contains(advanced),
+                "{advanced} must stay hidden from the default help: {help}"
+            );
+        }
+    }
+
+    #[test]
     fn bounded_suffix_requires_microbatch_opt_in() {
         let flag = "--microbatch-bounded-suffix";
         assert!(
@@ -434,15 +671,14 @@ mod tests {
 
     #[test]
     fn ready_consolidation_poll_is_scoped_to_the_daemon() {
-        assert_eq!(
-            Args::try_parse_from(["worker"])
-                .unwrap()
-                .ready_consolidation_poll_ms,
-            None
-        );
-        assert!(
+        let default = Args::try_parse_from(["worker"]).unwrap();
+        assert_eq!(default.ready_consolidation_poll_ms, None);
+        let unscoped =
             Args::try_parse_from(["worker", "--ready-consolidation-poll-ms", "250"])
-                .is_err()
+                .unwrap();
+        assert!(
+            unscoped.resolve_config().is_err(),
+            "ready polling needs bounded consolidation and a table scope"
         );
         let mut args = vec![
             "worker",
@@ -455,8 +691,10 @@ mod tests {
         assert_eq!(
             Args::try_parse_from(args.clone())
                 .unwrap()
-                .ready_consolidation_poll_ms,
-            Some(250)
+                .resolve_config()
+                .unwrap()
+                .ready_consolidation_poll,
+            Some(Duration::from_millis(250))
         );
         args.push("--once");
         assert!(Args::try_parse_from(args).is_err());
@@ -466,7 +704,7 @@ mod tests {
     fn microbatch_is_explicit_and_allows_time_only_or_threshold_policies() {
         let default = Args::try_parse_from(["worker"]).unwrap();
         assert!(default.microbatch_policy().is_none());
-        assert!(!default.bounded_consolidation);
+        assert_eq!(default.bounded_consolidation, None);
         let time_only =
             Args::try_parse_from(["worker", "--bounded-consolidation", "--microbatch"])
                 .unwrap()
@@ -496,7 +734,20 @@ mod tests {
 
     #[test]
     fn microbatch_rejects_unenabled_options_and_invalid_limits() {
-        assert!(Args::try_parse_from(["worker", "--microbatch"]).is_err());
+        assert!(
+            Args::try_parse_from(["worker", "--microbatch"])
+                .unwrap()
+                .resolve_config()
+                .is_err(),
+            "microbatch needs bounded consolidation"
+        );
+        // A profile can satisfy that prerequisite without repeating the flag.
+        assert!(
+            Args::try_parse_from(["worker", "--profile=maintenance", "--microbatch"])
+                .unwrap()
+                .resolve_config()
+                .is_ok()
+        );
         for option in [
             "--microbatch-min-rows",
             "--microbatch-min-bytes",
