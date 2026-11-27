@@ -22,3 +22,24 @@
 - 可选：`psycopg` + `pgvector`（pgvector 兼容服务示例）。
 
 环境变量与最小示例见 [快速开始](../../../website/docs/engine/vector-search/quickstart.md)。
+
+## 环境初始化（元数据库）
+
+Notebook 需要**按当前仓库初始化过**的元数据库。第一次使用或升级代码后，建议重建一个专用库：
+
+```bash
+# 连接信息走标准 PG 变量；容器里的 QA 库示例见下方说明
+PGHOST=127.0.0.1 PGPORT=5432 PGUSER=lakesoul_test PGPASSWORD=... \
+  ./setup_tutorial_db.sh lakesoul_tutorial
+```
+
+脚本会执行 `script/meta_init.sql` 与 `script/metadata-migrations/V400000*.sql`，最后打印需要 `source`/导出的 `LAKESOUL_PG_*` 变量。
+设置之后重启 Jupyter kernel，再运行 notebook。
+
+常见报错对照：
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 第 1 个 code cell 的元数据自检报错 / `table not found` 但写入成功 | 连到了旧 schema 的库，或扩展/内核版本过旧 | 用脚本重建库；重启 kernel；确认扩展已按当前源码重建（`cd python && maturin develop`） |
+| `column ... does not exist`（如 `covered_files`、`creator`） | 缺 `script/metadata-migrations/V400000*` | 对目标库执行脚本（可重复执行） |
+| `AlreadyExistsError` | 上次运行残留演示表 | 新版 notebook 的 `ensure_demo()` 会自动清理；或手动 `catalog.drop_table(...)` |
