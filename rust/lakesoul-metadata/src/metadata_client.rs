@@ -589,18 +589,6 @@ async fn commit_data_commits_in_transaction(
     Ok(commit_ids)
 }
 
-fn metadata_commit_error(error: tokio_postgres::Error) -> LakeSoulMetaDataError {
-    // Constraint/transaction-rollback errors prove the commit aborted. Other
-    // server errors can arrive after local durability.
-    if error.code().is_some_and(|code| {
-        matches!(&code.code()[..2], "23" | "40") && code.code() != "40003"
-    }) {
-        LakeSoulMetaDataError::PostgresError(error)
-    } else {
-        LakeSoulMetaDataError::InsertCommitOutcomeUnknown(error)
-    }
-}
-
 fn table_info_from_row(row: &tokio_postgres::Row) -> TableInfo {
     TableInfo {
         table_id: row.get(0),
@@ -712,7 +700,6 @@ fn active_files_from_commits(
     active.reverse();
     Ok(active)
 }
-
 
 /// One coherent primary PostgreSQL view used for an entire batch request.
 /// File paths are immutable snapshot inputs; before reading index objects,
