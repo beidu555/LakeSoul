@@ -819,12 +819,14 @@ fn trace_preparation(
     definition_ms: u128,
     pin_ms: u128,
     mutation_ms: u128,
+    mutation_state_ms: u128,
+    mutation_size_ms: u128,
 ) {
     if std::env::var_os("LAKESOUL_VECTOR_WORKER_TRACE").is_none() {
         return;
     }
     eprintln!(
-        "VECTOR_CONSOLIDATION_PREP prefix={prefix} reason={reason} cut_ms={cut_ms} work_ms={work_ms} proof_ms={proof_ms} definition_ms={definition_ms} pin_ms={pin_ms} mutation_ms={mutation_ms}"
+        "VECTOR_CONSOLIDATION_PREP prefix={prefix} reason={reason} cut_ms={cut_ms} work_ms={work_ms} proof_ms={proof_ms} definition_ms={definition_ms} pin_ms={pin_ms} mutation_ms={mutation_ms} mutation_state_ms={mutation_state_ms} mutation_size_ms={mutation_size_ms}"
     );
 }
 
@@ -851,6 +853,11 @@ async fn prepare_run(
     let mut definition_ms = 0u128;
     let mut pin_ms = 0u128;
     let mut mutation_ms = 0u128;
+    // Diagnostics only: split the mutation phase between the chain/sidecar
+    // load and the per-run immutable size probe. `mutation_ms` remains the
+    // total so existing trace comparisons stay valid.
+    let mut mutation_state_ms = 0u128;
+    let mut mutation_size_ms = 0u128;
     macro_rules! mark {
         ($slot:ident) => {{
             $slot = phase.elapsed().as_millis();
@@ -869,6 +876,8 @@ async fn prepare_run(
                     definition_ms,
                     pin_ms,
                     mutation_ms,
+                    mutation_state_ms,
+                    mutation_size_ms,
                 );
             }
             return Ok($value);
@@ -989,10 +998,19 @@ async fn prepare_run(
     };
     let mutation = tokio::select! {
         result = async {
-            if !mutation_chain_fits(source, &cut, budget).await? {
-                return Ok::<_, rootcause::Report>(None);
+            // Sub-phase timings are returned from this branch and folded into
+            // the accumulators after the select: `mark!` cannot be used here
+            // because the sibling arm also claims `phase` and `mutation_ms`.
+            let mut state_ms = 0u128;
+            let mut size_ms = 0u128;
+            let chain_started = std::time::Instant::now();
+            let mutation_chain_fits = mutation_chain_fits(source, &cut, budget).await?;
+            state_ms += chain_started.elapsed().as_millis();
+            if !mutation_chain_fits {
+                return Ok::<_, rootcause::Report>((None, state_ms, size_ms));
             }
             // Check actual immutable object sizes while the cut is pinned.
+            let size_started = std::time::Instant::now();
             for entry in selected_runs.iter().flatten() {
                 let path = Path::parse(&entry.filename)?;
                 if path.as_ref() != entry.filename {
@@ -1002,7 +1020,11 @@ async fn prepare_run(
                     bail!("selected vector segment size differs from catalog metadata");
                 }
             }
-            Ok(Some(load_state(source, cut.mutation_head.as_deref(), cut.mutation_records, cut.version).await?))
+            size_ms += size_started.elapsed().as_millis();
+            let load_started = std::time::Instant::now();
+            let mutation = load_state(source, cut.mutation_head.as_deref(), cut.mutation_records, cut.version).await?;
+            state_ms += load_started.elapsed().as_millis();
+            Ok((Some(mutation), state_ms, size_ms))
         } => result?,
         _ = pin.cancelled() => {
             mark!(mutation_ms);
@@ -1010,6 +1032,9 @@ async fn prepare_run(
         }
     };
     mark!(mutation_ms);
+    let (mutation, state_ms, size_ms) = mutation;
+    mutation_state_ms = state_ms;
+    mutation_size_ms = size_ms;
     let Some(mutation) = mutation else {
         done!("mutation_budget", Preparation::Deferred)
     };
