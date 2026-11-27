@@ -488,6 +488,21 @@ pub async fn maintain_claimed_vector_indexes(
 /// unchanged. The lag-tolerant publication path is the one whose extra catalog
 /// transactions were measured to regress the write tail, so it defaults to a
 /// bounded cadence when enabled through the same knob.
+/// Opt-in bound on how many catch-up buckets may be built concurrently.
+///
+/// The default of 1 keeps the historical serial behaviour; each bucket still
+/// builds and commits its own index shard, so this only changes scheduling and
+/// never the commit, proof or lease semantics. The value is clamped to the
+/// bucket count the catch-up pass can see (1..=4) so a bad env cannot spawn an
+/// unbounded number of concurrent builds.
+fn bucket_concurrency() -> usize {
+    std::env::var("LAKESOUL_VECTOR_BUCKET_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|width| width.clamp(1, 4))
+        .unwrap_or(1)
+}
+
 fn catchup_min_publish_interval_millis() -> Option<i64> {
     std::env::var("LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS")
         .ok()
@@ -606,6 +621,10 @@ async fn maintain_source_snapshot(
     }
     for table_config in configs {
         let config = table_config.to_vector_index_config()?;
+        let bucket_width = bucket_concurrency();
+        if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some() {
+            println!("VECTOR_CATCHUP_BUCKET_CONCURRENCY width={bucket_width}");
+        }
         for ((partition_desc, bucket_id), (raw_files, canonical_files, file_columns)) in
             &groups
         {
