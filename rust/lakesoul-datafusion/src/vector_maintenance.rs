@@ -8,23 +8,27 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use futures::{StreamExt, TryStreamExt};
 use lakesoul_common::IndexKind;
 use lakesoul_common::ser::arrow_java::schema_from_table_info_metadata;
 use lakesoul_io::index::commit::ResolvedIndex;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::index::prefix::canonical_index_prefix;
 use lakesoul_io::vector::builder::VectorShardIndexBuilder;
-use lakesoul_metadata::MetaDataClient;
 use lakesoul_metadata::index_catalog::{
-    CommitMode, IndexCommitView, IndexSourcePublication, VectorSegmentEntry,
+    CommitMode, IndexCommitView, IndexReadLeaseGuard, IndexSourcePublication,
+    VectorCatalog, VectorSegmentEntry,
 };
 use lakesoul_metadata::index_source::{
     INDEX_SOURCE_PROTOCOL_VERSION, IndexSourceCapture, IndexSourceSnapshot,
     IndexSourceStore, canonical_source_path, source_file_bucket,
 };
+use lakesoul_metadata::{MetaDataClient, VectorBatchMetadata};
+use lakesoul_vector::VectorIndexConfig;
 use lakesoul_vector::rabitq::segment::IndexHeader;
 use lakesoul_vector::vector_commit::commit_vector_build_with_source;
-use rootcause::{bail, report};
+use object_store::ObjectStore;
+use rootcause::{Report, bail, report};
 
 use crate::index::store_for_files;
 use crate::vector_index::{
@@ -625,324 +629,441 @@ async fn maintain_source_snapshot(
         if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some() {
             println!("VECTOR_CATCHUP_BUCKET_CONCURRENCY width={bucket_width}");
         }
-        for ((partition_desc, bucket_id), (raw_files, canonical_files, file_columns)) in
-            &groups
-        {
-            let group_started = std::time::Instant::now();
-            let prefix = canonical_index_prefix(
-                &table.table_path,
-                partition_desc,
-                *bucket_id,
-                IndexKind::Vector,
-                &config.column_name,
-            )?;
-            let base = snapshot.index_views.get(&prefix);
-            let old = match base {
-                Some(view) => source_store.lookup(view.commit_id).await?,
-                None => None,
-            };
-            let old_guard_current = if let Some(base) = base {
-                let token = source_store.head_token(&prefix).await?;
-                if token
-                    .as_ref()
-                    .is_some_and(|token| token.commit_id != base.commit_id)
-                {
-                    bail!(
-                        "verified vector snapshot changed during preparation; retry the complete source snapshot"
-                    );
-                }
-                token.is_some_and(|token| token.table_guard_current)
+        // Shared by every bucket of this index configuration; a bucket only
+        // contributes its own canonical prefix and staging scope.
+        let builder = |prefix: &str,
+                       staging: Option<&str>,
+                       files: Vec<String>|
+         -> crate::Result<VectorShardIndexBuilder> {
+            let builder = VectorShardIndexBuilder::new(
+                store.clone(),
+                config.clone(),
+                files,
+                primary_keys.to_vec(),
+                store_options.clone().into(),
+                None,
+            )
+            .with_index_prefix(prefix);
+            Ok(if let Some(staging) = staging {
+                builder.with_output_subprefix(staging)?
             } else {
-                false
-            };
-            let mut proof = IndexSourceSnapshot::capture(
-                &snapshot,
-                canonical_files,
-                IndexSourceCapture {
-                    partition_desc: partition_desc.clone(),
-                    column: config.column_name.clone(),
-                    bucket_id: *bucket_id,
-                    index_epoch,
-                    schema_identity: schema_identity.clone(),
-                    codebook_id: uuid::Uuid::new_v4().to_string(),
-                    visibility_complete: true,
-                },
-            )?;
-            let reusable = old.as_ref().filter(|old| {
-                old_guard_current
-                    && proof_allows_delta(old, &proof)
-                    && base.is_some_and(|view| {
-                        IndexHeader::deserialize(&view.header).is_ok_and(|header| {
-                            header.key_kind == key_kind
-                                && header.dim == config.dim
-                                && header.metric == config.metric
-                                && header.total_bits == config.total_bits
-                                && header.rotator_type == config.rotator_type
-                        })
-                    })
-            });
-            let pending_start =
-                reusable.map(|old| old.source_files.len()).filter(|start| {
-                    file_columns[*start..].iter().all(|columns| {
-                        let fields =
-                            columns.split(',').collect::<std::collections::HashSet<_>>();
-                        fields.contains(config.column_name.as_str())
-                            && primary_keys
-                                .iter()
-                                .all(|key| fields.contains(key.as_str()))
-                    })
-                });
-            if let Some(old) = reusable {
-                proof.codebook_id = old.codebook_id.clone();
-                if old.source_files == proof.source_files {
-                    read_views.ensure_valid()?;
-                    if old.source_partition_version == proof.source_partition_version
-                        && old.metadata_snapshot == proof.metadata_snapshot
-                    {
-                        report.noop += 1;
-                        trace_bucket_timing(
-                            "noop",
-                            partition_desc,
-                            *bucket_id,
-                            group_started,
-                        );
-                        continue;
-                    }
-                    let base = base
-                        .ok_or_else(|| report!("verified delta lacks captured base"))?;
-                    let publication = IndexSourcePublication {
-                        mode: CommitMode::Delta,
-                        expected: (base.generation, base.version),
-                        mutation_head: base.mutation_head.clone(),
-                        mutation_records: base.mutation_records,
-                        source: &proof,
-                    };
-                    if let Some(claim) = claim {
-                        catalog
-                            .commit_claimed_source(
-                                &prefix,
-                                &base.header,
-                                &[],
-                                publication,
-                                claim,
-                            )
-                            .await?;
-                    } else {
-                        catalog
-                            .commit_with_source(&prefix, &base.header, &[], publication)
-                            .await?;
-                    }
-                    read_views.ensure_valid()?;
-                    report.published += 1;
-                    report.delta += 1;
-                    report.shards.push(PublishedShard {
-                        partition: partition_desc.clone(),
-                        bucket: *bucket_id,
-                        covered_data_files: proof.source_files.len(),
-                        source_partition_version: Some(proof.source_partition_version),
-                        published_unix_ms: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |elapsed| elapsed.as_millis() as i64),
-                    });
-                    trace_bucket_timing(
-                        "delta",
+                builder
+            })
+        };
+        let ctx = CatchupCtx {
+            snapshot: &snapshot,
+            catalog: &catalog,
+            read_views: &read_views,
+            source_store: &source_store,
+            client,
+            store: &store,
+            config: &config,
+            primary_keys,
+            key_kind,
+            index_epoch,
+            schema_identity: &schema_identity,
+            table_path: &table.table_path,
+            claim,
+            builder: &builder,
+        };
+        let buckets = groups.iter().map(
+            |(
+                (partition_desc, bucket_id),
+                (raw_files, canonical_files, file_columns),
+            )| {
+                (
+                    partition_desc.as_str(),
+                    *bucket_id,
+                    raw_files.as_slice(),
+                    canonical_files.as_slice(),
+                    file_columns.as_slice(),
+                )
+            },
+        );
+        // `try_buffer_unordered` preserves the historical fail-closed pass: the
+        // first bucket error ends the pass and no later bucket starts. At the
+        // default width of 1 this is strictly sequential in `groups` order.
+        let outcomes = futures::stream::iter(buckets)
+            .map(
+                |(
+                    partition_desc,
+                    bucket_id,
+                    raw_files,
+                    canonical_files,
+                    file_columns,
+                )| {
+                    // The fallible buffer consumes `Result<future, error>`
+                    // items so that a bucket error stops the pass immediately.
+                    Ok::<_, Report>(catchup_one_bucket(
+                        &ctx,
                         partition_desc,
-                        *bucket_id,
-                        group_started,
-                    );
-                    continue;
-                }
-            }
+                        bucket_id,
+                        raw_files,
+                        canonical_files,
+                        file_columns,
+                    ))
+                },
+            )
+            .try_buffer_unordered(bucket_width)
+            .try_collect::<Vec<_>>()
+            .await?;
+        for outcome in outcomes {
+            outcome.merge_into(&mut report);
+        }
+    }
+    read_views.ensure_valid()?;
+    Ok(report)
+}
 
-            let staging = if let Some(claim) = claim {
-                let staging = format!(
-                    "_builds/{}-{}",
-                    claim.lease_token,
-                    uuid::Uuid::new_v4().simple()
-                );
-                if !client
-                    .register_index_staging(claim, &prefix, &staging)
-                    .await?
-                {
-                    bail!("maintenance claim was lost before registering vector outputs");
+/// Counters of one catch-up bucket, merged serially after the bounded
+/// concurrency window drains. Bucket futures share no mutable state: each
+/// bucket derives its own prefix, source proof, expected `(generation,
+/// version)`, lease and CAS publication.
+#[derive(Debug)]
+enum BucketOutcome {
+    /// Captured proof already matches the published shard.
+    Noop,
+    /// A metadata-only delta was published on top of the captured base.
+    Delta(PublishedShard),
+    /// A fresh or rebuild shard was published.
+    Built {
+        shard: PublishedShard,
+        mode: CommitMode,
+    },
+    /// The publication-admission throttle skipped the bucket without a commit.
+    Throttled,
+}
+
+impl BucketOutcome {
+    fn merge_into(self, report: &mut VerifiedMaintenanceReport) {
+        match self {
+            Self::Noop => report.noop += 1,
+            Self::Delta(shard) => {
+                report.published += 1;
+                report.delta += 1;
+                report.shards.push(shard);
+            }
+            Self::Built { shard, mode } => {
+                report.published += 1;
+                match mode {
+                    CommitMode::Rebuild => report.rebuilt += 1,
+                    CommitMode::Delta => report.delta += 1,
                 }
-                Some(staging)
-            } else {
-                None
-            };
-            let builder = |files: Vec<String>| -> crate::Result<VectorShardIndexBuilder> {
-                let builder = VectorShardIndexBuilder::new(
-                    store.clone(),
-                    config.clone(),
-                    files,
-                    primary_keys.to_vec(),
-                    store_options.clone().into(),
-                    None,
-                )
-                .with_index_prefix(prefix.clone());
-                Ok(if let Some(staging) = &staging {
-                    builder.with_output_subprefix(staging.clone())?
-                } else {
-                    builder
+                report.shards.push(shard);
+            }
+            Self::Throttled => {}
+        }
+    }
+}
+
+/// Immutable shared view of one catch-up pass. Every bucket still derives its
+/// own prefix, source proof, expected catalog version, lease and CAS commit;
+/// this context only carries values identical for all buckets of a pass.
+struct CatchupCtx<'a, B> {
+    snapshot: &'a VectorBatchMetadata,
+    catalog: &'a VectorCatalog,
+    read_views: &'a IndexReadLeaseGuard,
+    source_store: &'a IndexSourceStore,
+    client: &'a MetaDataClient,
+    store: &'a std::sync::Arc<dyn ObjectStore>,
+    config: &'a VectorIndexConfig,
+    primary_keys: &'a [String],
+    key_kind: u64,
+    index_epoch: i64,
+    schema_identity: &'a str,
+    table_path: &'a str,
+    claim: Option<&'a lakesoul_metadata::maintenance::MaintenanceClaim>,
+    builder: &'a B,
+}
+
+/// Build and publish one `(partition, bucket, index column)` catch-up unit.
+///
+/// This is the historical serial loop body: it keeps its own canonical prefix,
+/// source proof, expected catalog version, read-pin checks and CAS publication.
+async fn catchup_one_bucket<B>(
+    ctx: &CatchupCtx<'_, B>,
+    partition_desc: &str,
+    bucket_id: u32,
+    raw_files: &[String],
+    canonical_files: &[String],
+    file_columns: &[String],
+) -> crate::Result<BucketOutcome>
+where
+    B: Fn(&str, Option<&str>, Vec<String>) -> crate::Result<VectorShardIndexBuilder>,
+{
+    let group_started = std::time::Instant::now();
+    let prefix = canonical_index_prefix(
+        ctx.table_path,
+        partition_desc,
+        bucket_id,
+        IndexKind::Vector,
+        &ctx.config.column_name,
+    )?;
+    let base = ctx.snapshot.index_views.get(&prefix);
+    let old = match base {
+        Some(view) => ctx.source_store.lookup(view.commit_id).await?,
+        None => None,
+    };
+    let old_guard_current = if let Some(base) = base {
+        let token = ctx.source_store.head_token(&prefix).await?;
+        if token
+            .as_ref()
+            .is_some_and(|token| token.commit_id != base.commit_id)
+        {
+            bail!(
+                "verified vector snapshot changed during preparation; retry the complete source snapshot"
+            );
+        }
+        token.is_some_and(|token| token.table_guard_current)
+    } else {
+        false
+    };
+    let mut proof = IndexSourceSnapshot::capture(
+        ctx.snapshot,
+        canonical_files,
+        IndexSourceCapture {
+            partition_desc: partition_desc.to_string(),
+            column: ctx.config.column_name.clone(),
+            bucket_id,
+            index_epoch: ctx.index_epoch,
+            schema_identity: ctx.schema_identity.to_string(),
+            codebook_id: uuid::Uuid::new_v4().to_string(),
+            visibility_complete: true,
+        },
+    )?;
+    let reusable = old.as_ref().filter(|old| {
+        old_guard_current
+            && proof_allows_delta(old, &proof)
+            && base.is_some_and(|view| {
+                IndexHeader::deserialize(&view.header).is_ok_and(|header| {
+                    header.key_kind == ctx.key_kind
+                        && header.dim == ctx.config.dim
+                        && header.metric == ctx.config.metric
+                        && header.total_bits == ctx.config.total_bits
+                        && header.rotator_type == ctx.config.rotator_type
                 })
-            };
-            let build_started = std::time::Instant::now();
-            let mut mode = CommitMode::Rebuild;
-            let mut built = None;
-            if let (Some(start), Some(base)) = (pending_start, base) {
-                // Publication-admission throttle: the background catch-up may
-                // publish a proof that lags the live DATA frontier, and each such
-                // publication costs a mutation object write plus a catalog
-                // transaction that competes with the writer. Bounding the cadence
-                // per shard keeps the freshness benefit without the write-tail
-                // regression. Disabled unless a positive interval is configured.
-                if let Some(min_interval) = catchup_min_publish_interval_millis() {
-                    let age = catalog
-                        .head_commit_age_millis(&prefix)
-                        .await
-                        .map_err(|error| {
-                            report!("vector catch-up could not read the head commit age: {error}")
-                        })?;
-                    if let Some(age) = age {
-                        if age < min_interval {
-                            if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some()
-                            {
-                                println!(
-                                    "VECTOR_CATCHUP_THROTTLED bucket={bucket_id} age_ms={age} min_interval_ms={min_interval}"
-                                );
-                            }
-                            continue;
-                        }
-                    }
-                }
-                read_views.ensure_valid()?;
-                let delta = builder(raw_files[start..].to_vec())?
-                    .with_base(to_resolved_index(&prefix, base)?);
-                let result = tokio::select! {
-                    result = delta.build() => result,
-                    _ = read_views.cancelled() => bail!("vector build lease expired; retry a fresh snapshot"),
-                };
-                read_views.ensure_valid()?;
-                if let Ok(outcome) = result {
-                    mode = CommitMode::Delta;
-                    built = Some(outcome);
-                }
-                // Sparse/missing-vector suffixes and incompatible persisted
-                // artifacts recover only from the complete captured MOR shard.
+            })
+    });
+    let pending_start = reusable.map(|old| old.source_files.len()).filter(|start| {
+        file_columns[*start..].iter().all(|columns| {
+            let fields = columns.split(',').collect::<std::collections::HashSet<_>>();
+            fields.contains(ctx.config.column_name.as_str())
+                && ctx
+                    .primary_keys
+                    .iter()
+                    .all(|key| fields.contains(key.as_str()))
+        })
+    });
+    if let Some(old) = reusable {
+        proof.codebook_id = old.codebook_id.clone();
+        if old.source_files == proof.source_files {
+            ctx.read_views.ensure_valid()?;
+            if old.source_partition_version == proof.source_partition_version
+                && old.metadata_snapshot == proof.metadata_snapshot
+            {
+                trace_bucket_timing("noop", partition_desc, bucket_id, group_started);
+                return Ok(BucketOutcome::Noop);
             }
-            let built = match built {
-                Some(built) => built,
-                None => {
-                    proof.codebook_id = uuid::Uuid::new_v4().to_string();
-                    read_views.ensure_valid()?;
-                    let rebuild = builder(raw_files.clone())?;
-                    let result = tokio::select! {
-                        result = rebuild.rebuild() => result,
-                        _ = read_views.cancelled() => bail!("vector rebuild lease expired; retry a fresh snapshot"),
-                    };
-                    read_views.ensure_valid()?;
-                    let rebuilt = result.map_err(|error| report!(
-                        "RequiresRebuild: complete MOR rebuild for '{prefix}' failed: {error}"
-                    ))?;
-                    if !rebuilt
-                        .new_segments
-                        .iter()
-                        .any(|segment| segment.num_vectors > 0)
-                    {
-                        bail!(
-                            "RequiresRebuild: '{prefix}' has no non-null vector anchors"
-                        )
-                    }
-                    rebuilt
-                }
+            let base =
+                base.ok_or_else(|| report!("verified delta lacks captured base"))?;
+            let publication = IndexSourcePublication {
+                mode: CommitMode::Delta,
+                expected: (base.generation, base.version),
+                mutation_head: base.mutation_head.clone(),
+                mutation_records: base.mutation_records,
+                source: &proof,
             };
-            read_views
-                .ensure_valid()
-                .map_err(|error| report!("vector catch-up lost its read pin after building bucket {bucket_id}: {error}"))?;
-            let build_ms = build_started.elapsed().as_millis();
-            let publish_started = std::time::Instant::now();
-            let segments = to_catalog_segments(&built.new_segments);
-            let published = if let Some(claim) = claim {
-                lakesoul_vector::vector_commit::commit_claimed_vector_build(
-                    &store,
-                    &catalog,
-                    &prefix,
-                    &built.header,
-                    segments,
-                    built.upserted_keys,
-                    mode,
-                    base,
-                    &proof,
-                    claim,
-                )
-                .await
-                .map_err(|error| {
-                    report!(
-                        "vector catch-up could not publish bucket {bucket_id}: {error}"
-                    )
-                })?
+            if let Some(claim) = ctx.claim {
+                ctx.catalog
+                    .commit_claimed_source(&prefix, &base.header, &[], publication, claim)
+                    .await?;
             } else {
-                commit_vector_build_with_source(
-                    &store,
-                    &catalog,
-                    &prefix,
-                    &built.header,
-                    segments,
-                    built.upserted_keys,
-                    mode,
-                    base,
-                    &proof,
-                )
-                .await
-                .map_err(|error| {
-                    report!(
-                        "vector catch-up could not publish bucket {bucket_id}: {error}"
-                    )
-                })?
-            };
-            read_views.ensure_valid().map_err(|error| {
-                report!("vector catch-up lost its read pin after publishing bucket {bucket_id}: {error}")
-            })?;
-            if published.is_none() {
-                bail!(
-                    "vector shard '{prefix}' was not published; retry a fresh source/index snapshot"
-                )
+                ctx.catalog
+                    .commit_with_source(&prefix, &base.header, &[], publication)
+                    .await?;
             }
-            if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some() {
-                println!(
-                    "VECTOR_CATCHUP_PHASE bucket={bucket_id} mode={:?} suffix_files={} build_ms={build_ms} publish_ms={}",
-                    mode,
-                    proof.source_files.len(),
-                    publish_started.elapsed().as_millis(),
-                );
-            }
-            report.published += 1;
-            report.shards.push(PublishedShard {
-                partition: partition_desc.clone(),
-                bucket: *bucket_id,
+            ctx.read_views.ensure_valid()?;
+            let shard = PublishedShard {
+                partition: partition_desc.to_string(),
+                bucket: bucket_id,
                 covered_data_files: proof.source_files.len(),
                 source_partition_version: Some(proof.source_partition_version),
                 published_unix_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_millis() as i64),
-            });
-            match mode {
-                CommitMode::Rebuild => report.rebuilt += 1,
-                CommitMode::Delta => report.delta += 1,
-            }
-            trace_bucket_timing(
-                match mode {
-                    CommitMode::Delta => "delta",
-                    CommitMode::Rebuild => "rebuild",
-                },
-                partition_desc,
-                *bucket_id,
-                group_started,
-            );
+            };
+            trace_bucket_timing("delta", partition_desc, bucket_id, group_started);
+            return Ok(BucketOutcome::Delta(shard));
         }
     }
-    read_views.ensure_valid()?;
-    Ok(report)
+
+    let staging = if let Some(claim) = ctx.claim {
+        let staging = format!(
+            "_builds/{}-{}",
+            claim.lease_token,
+            uuid::Uuid::new_v4().simple()
+        );
+        if !ctx
+            .client
+            .register_index_staging(claim, &prefix, &staging)
+            .await?
+        {
+            bail!("maintenance claim was lost before registering vector outputs");
+        }
+        Some(staging)
+    } else {
+        None
+    };
+    let build_started = std::time::Instant::now();
+    let mut mode = CommitMode::Rebuild;
+    let mut built = None;
+    if let (Some(start), Some(base)) = (pending_start, base) {
+        // Publication-admission throttle: the background catch-up may
+        // publish a proof that lags the live DATA frontier, and each such
+        // publication costs a mutation object write plus a catalog
+        // transaction that competes with the writer. Bounding the cadence
+        // per shard keeps the freshness benefit without the write-tail
+        // regression. Disabled unless a positive interval is configured.
+        if let Some(min_interval) = catchup_min_publish_interval_millis() {
+            let age =
+                ctx.catalog
+                    .head_commit_age_millis(&prefix)
+                    .await
+                    .map_err(|error| {
+                        report!(
+                            "vector catch-up could not read the head commit age: {error}"
+                        )
+                    })?;
+            if let Some(age) = age {
+                if age < min_interval {
+                    if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some() {
+                        println!(
+                            "VECTOR_CATCHUP_THROTTLED bucket={bucket_id} age_ms={age} min_interval_ms={min_interval}"
+                        );
+                    }
+                    return Ok(BucketOutcome::Throttled);
+                }
+            }
+        }
+        ctx.read_views.ensure_valid()?;
+        let delta =
+            (ctx.builder)(&prefix, staging.as_deref(), raw_files[start..].to_vec())?
+                .with_base(to_resolved_index(&prefix, base)?);
+        let result = tokio::select! {
+            result = delta.build() => result,
+            _ = ctx.read_views.cancelled() => bail!("vector build lease expired; retry a fresh snapshot"),
+        };
+        ctx.read_views.ensure_valid()?;
+        if let Ok(outcome) = result {
+            mode = CommitMode::Delta;
+            built = Some(outcome);
+        }
+        // Sparse/missing-vector suffixes and incompatible persisted
+        // artifacts recover only from the complete captured MOR shard.
+    }
+    let built = match built {
+        Some(built) => built,
+        None => {
+            proof.codebook_id = uuid::Uuid::new_v4().to_string();
+            ctx.read_views.ensure_valid()?;
+            let rebuild = (ctx.builder)(&prefix, staging.as_deref(), raw_files.to_vec())?;
+            let result = tokio::select! {
+                result = rebuild.rebuild() => result,
+                _ = ctx.read_views.cancelled() => bail!("vector rebuild lease expired; retry a fresh snapshot"),
+            };
+            ctx.read_views.ensure_valid()?;
+            let rebuilt = result.map_err(|error| {
+                report!(
+                    "RequiresRebuild: complete MOR rebuild for '{prefix}' failed: {error}"
+                )
+            })?;
+            if !rebuilt
+                .new_segments
+                .iter()
+                .any(|segment| segment.num_vectors > 0)
+            {
+                bail!("RequiresRebuild: '{prefix}' has no non-null vector anchors")
+            }
+            rebuilt
+        }
+    };
+    ctx.read_views.ensure_valid().map_err(|error| {
+        report!(
+            "vector catch-up lost its read pin after building bucket {bucket_id}: {error}"
+        )
+    })?;
+    let build_ms = build_started.elapsed().as_millis();
+    let publish_started = std::time::Instant::now();
+    let segments = to_catalog_segments(&built.new_segments);
+    let published = if let Some(claim) = ctx.claim {
+        lakesoul_vector::vector_commit::commit_claimed_vector_build(
+            ctx.store,
+            ctx.catalog,
+            &prefix,
+            &built.header,
+            segments,
+            built.upserted_keys,
+            mode,
+            base,
+            &proof,
+            claim,
+        )
+        .await
+        .map_err(|error| {
+            report!("vector catch-up could not publish bucket {bucket_id}: {error}")
+        })?
+    } else {
+        commit_vector_build_with_source(
+            ctx.store,
+            ctx.catalog,
+            &prefix,
+            &built.header,
+            segments,
+            built.upserted_keys,
+            mode,
+            base,
+            &proof,
+        )
+        .await
+        .map_err(|error| {
+            report!("vector catch-up could not publish bucket {bucket_id}: {error}")
+        })?
+    };
+    ctx.read_views.ensure_valid().map_err(|error| {
+        report!("vector catch-up lost its read pin after publishing bucket {bucket_id}: {error}")
+    })?;
+    if published.is_none() {
+        bail!(
+            "vector shard '{prefix}' was not published; retry a fresh source/index snapshot"
+        )
+    }
+    if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some() {
+        println!(
+            "VECTOR_CATCHUP_PHASE bucket={bucket_id} mode={:?} suffix_files={} build_ms={build_ms} publish_ms={}",
+            mode,
+            proof.source_files.len(),
+            publish_started.elapsed().as_millis(),
+        );
+    }
+    let shard = PublishedShard {
+        partition: partition_desc.to_string(),
+        bucket: bucket_id,
+        covered_data_files: proof.source_files.len(),
+        source_partition_version: Some(proof.source_partition_version),
+        published_unix_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as i64),
+    };
+    trace_bucket_timing(
+        match mode {
+            CommitMode::Delta => "delta",
+            CommitMode::Rebuild => "rebuild",
+        },
+        partition_desc,
+        bucket_id,
+        group_started,
+    );
+    Ok(BucketOutcome::Built { shard, mode })
 }
 
 pub(crate) fn proof_allows_delta(
