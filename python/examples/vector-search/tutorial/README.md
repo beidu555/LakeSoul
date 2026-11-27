@@ -13,6 +13,7 @@
 | [native_python_batch.ipynb](native_python_batch.ipynb) | Python原生批量：Session/Table入口、L2/IP、index/exact、返回结构、基线验证与清理 |
 | [native_batch_sql.ipynb](native_batch_sql.ipynb) | 一次SQL原生批量检索、query表/JSON输入、结果验证、可选pgwire与清理 |
 | [vector_upsert_compaction.ipynb](vector_upsert_compaction.ipynb) | 增量 upsert 与两层 compaction：写入后自动维护、deferred 延迟维护、`build_vector_index`/`rebuild_vector_index`，以及维护 worker 的 `--profile=online|maintenance` 自动 compaction |
+| [vector_upsert_compaction_bench.ipynb](vector_upsert_compaction_bench.ipynb) | Upsert / compaction 性能测试：写延迟 P50/P95、内联 vs deferred 维护、搜索延迟、rebuild 与 worker 单轮合并耗时 |
 
 ## 前置条件
 
