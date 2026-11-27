@@ -28,6 +28,133 @@ use crate::index::key::{KeyCodec, KeyLayout};
 use crate::index::reader::{read_shard_batches, stream_shard_batches};
 use crate::vector::reader::extract_vector_batch;
 
+/// Env-gated diagnostic for the suffix read/decode phase of a build.
+///
+/// Enabled by any value of `LAKESOUL_VECTOR_READ_TIMING` and disabled by
+/// default.  It only adds timers: one `VECTOR_READ_PHASE` line is printed per
+/// builder call that reaches its read phase, so a later bounded parallel
+/// prefetch can be sized from the real read cost.  `read_us` covers the reader
+/// awaits plus vector extraction/decoding, never insert or quantisation.
+#[derive(Clone)]
+struct ReadPhaseTiming {
+    shared: Option<Arc<Mutex<ReadPhaseState>>>,
+    /// Number of source files this builder was asked to read.
+    files: usize,
+}
+
+#[derive(Default)]
+struct ReadPhaseState {
+    /// Set when the first read span starts; all reported durations are
+    /// relative to it.
+    started: Option<std::time::Instant>,
+    /// Read/decode span currently in flight, if any.
+    active: Option<std::time::Instant>,
+    /// Sum of the completed read/decode spans.
+    read: std::time::Duration,
+    /// Time from `started` until the first decoded batch was available.
+    first: Option<std::time::Duration>,
+    /// Read/decode operations awaited one after another.
+    calls: usize,
+}
+
+impl ReadPhaseTiming {
+    fn new(files: usize) -> Self {
+        Self {
+            shared: std::env::var_os("LAKESOUL_VECTOR_READ_TIMING")
+                .map(|_| Arc::new(Mutex::new(ReadPhaseState::default()))),
+            files,
+        }
+    }
+
+    /// Start one reader await or decode span; paired with [`Self::end_read`].
+    fn begin_read(&self) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        let mut state = shared.lock().expect("read timing lock");
+        state.started.get_or_insert_with(std::time::Instant::now);
+        state.active = Some(std::time::Instant::now());
+    }
+
+    /// End the span started by [`Self::begin_read`] and accumulate its wall
+    /// time into `read_us`.
+    fn end_read(&self) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        let mut state = shared.lock().expect("read timing lock");
+        if let Some(active) = state.active.take() {
+            state.read += active.elapsed();
+        }
+    }
+
+    /// Time one synchronous decode step (vector extraction), when enabled.
+    fn decode<T>(&self, decode: impl FnOnce() -> T) -> T {
+        if self.shared.is_none() {
+            return decode();
+        }
+        self.begin_read();
+        let decoded = decode();
+        self.end_read();
+        decoded
+    }
+
+    /// Record one decoded batch yielded by a streaming read.
+    fn batch(&self) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        let mut state = shared.lock().expect("read timing lock");
+        state.calls += 1;
+        if state.first.is_none()
+            && let Some(started) = state.started
+        {
+            state.first = Some(started.elapsed());
+        }
+    }
+
+    /// Record the batches a materialising helper returned.  That helper only
+    /// hands the first batch back after every source file has been read, so
+    /// the time to first batch is the time it took to return at all.
+    fn materialized_batches(&self, batches: usize) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        let mut state = shared.lock().expect("read timing lock");
+        state.calls += batches;
+        if batches > 0
+            && state.first.is_none()
+            && let Some(started) = state.started
+        {
+            state.first = Some(started.elapsed());
+        }
+    }
+
+    /// Print the single diagnostic line when a read phase ran.
+    ///
+    /// Every current build path awaits its read/decode operations one at a
+    /// time, so `concurrency` is always 1.
+    fn finish(&self) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        let state = shared.lock().expect("read timing lock");
+        if state.started.is_none() {
+            return;
+        }
+        println!(
+            "VECTOR_READ_PHASE files={} read_us={} first_us={} calls={} concurrency=1",
+            self.files,
+            state.read.as_micros(),
+            state.first.unwrap_or_default().as_micros(),
+            state.calls,
+        );
+        drop(state);
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+    }
+}
+
 /// Header and segment files produced by a build, for the caller to commit.
 #[derive(Debug, Clone)]
 pub struct ShardBuildOutcome {
@@ -54,6 +181,8 @@ pub struct VectorShardIndexBuilder {
     target_prefix: Option<String>,
     output_subprefix: Option<String>,
     streaming_incremental: bool,
+    /// Timer for the env-gated `VECTOR_READ_PHASE` diagnostic.
+    read_timing: ReadPhaseTiming,
 }
 
 /// Whether fresh/rebuild builds use the two-pass streaming reader.
@@ -75,6 +204,7 @@ impl VectorShardIndexBuilder {
         object_store_options: SecretMap,
         default_fs: Option<String>,
     ) -> Self {
+        let read_timing = ReadPhaseTiming::new(file_paths.len());
         Self {
             store,
             config,
@@ -91,6 +221,7 @@ impl VectorShardIndexBuilder {
                 "LAKESOUL_TRIAL_VECTOR_STREAMING_INCREMENTAL",
             )
             .is_ok_and(|value| value == "1"),
+            read_timing,
         }
     }
 
@@ -217,6 +348,9 @@ impl VectorShardIndexBuilder {
 
         self.validate_target_prefix()?;
         let index_prefix = self.index_prefix();
+        // Cloned before any consuming call so exactly one diagnostic line is
+        // emitted per builder call even when a fallback reads a second time.
+        let read_timing = self.read_timing.clone();
         if self.streaming_incremental
             && let Some(base) = self.base.clone()
         {
@@ -230,22 +364,35 @@ impl VectorShardIndexBuilder {
                     .collect(),
                 self.default_fs.clone(),
             );
-            return self
+            let outcome = self
                 .build_incremental_from_stream(base, index_prefix, stream)
                 .await;
+            read_timing.finish();
+            return outcome;
         }
-        if self.base.is_none()
-            && streaming_build_enabled()
-            && let Some(outcome) =
-                self.build_fresh_streaming(index_prefix.clone()).await?
-        {
-            return Ok(outcome);
+        if self.base.is_none() && streaming_build_enabled() {
+            match self.build_fresh_streaming(index_prefix.clone()).await {
+                Ok(Some(outcome)) => {
+                    read_timing.finish();
+                    return Ok(outcome);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    read_timing.finish();
+                    return Err(error);
+                }
+            }
         }
         let read_started = std::time::Instant::now();
-        let (codec, all_batches, source_keys) = self
-            .read_batches()
-            .await
-            .map_err(|e| RabitqError::Io(format!("Failed to read: {}", e)))?;
+        read_timing.begin_read();
+        let read = self.read_batches().await;
+        read_timing.end_read();
+        if let Ok((_, all_batches, _)) = &read {
+            read_timing.materialized_batches(all_batches.len());
+        }
+        read_timing.finish();
+        let (codec, all_batches, source_keys) =
+            read.map_err(|e| RabitqError::Io(format!("Failed to read: {}", e)))?;
         if std::env::var("LAKESOUL_VECTOR_BUCKET_TIMING").is_ok_and(|value| value == "1")
         {
             eprintln!(
@@ -319,16 +466,31 @@ impl VectorShardIndexBuilder {
 
         self.validate_target_prefix()?;
         let index_prefix = self.index_prefix();
-        if streaming_build_enabled()
-            && let Some(outcome) =
-                self.build_fresh_streaming(index_prefix.clone()).await?
-        {
-            return Ok(outcome);
+        // Cloned before any consuming call so exactly one diagnostic line is
+        // emitted per builder call even when a fallback reads a second time.
+        let read_timing = self.read_timing.clone();
+        if streaming_build_enabled() {
+            match self.build_fresh_streaming(index_prefix.clone()).await {
+                Ok(Some(outcome)) => {
+                    read_timing.finish();
+                    return Ok(outcome);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    read_timing.finish();
+                    return Err(error);
+                }
+            }
         }
-        let (codec, all_batches, _source_keys) = self
-            .read_batches()
-            .await
-            .map_err(|e| RabitqError::Io(format!("Failed to read: {}", e)))?;
+        read_timing.begin_read();
+        let read = self.read_batches().await;
+        read_timing.end_read();
+        if let Ok((_, all_batches, _)) = &read {
+            read_timing.materialized_batches(all_batches.len());
+        }
+        read_timing.finish();
+        let (codec, all_batches, _source_keys) =
+            read.map_err(|e| RabitqError::Io(format!("Failed to read: {}", e)))?;
         if all_batches.is_empty() {
             return Err(RabitqError::InvalidPersistence(
                 "no vectors found in data files",
@@ -378,12 +540,18 @@ impl VectorShardIndexBuilder {
                 .collect(),
             self.default_fs.clone(),
         ));
-        while let Some(batch) = pass1.next().await {
+        while let Some(batch) = {
+            self.read_timing.begin_read();
+            let next = pass1.next().await;
+            self.read_timing.end_read();
+            next
+        } {
             let batch =
                 batch.map_err(|e| RabitqError::Io(format!("stream read: {e}")))?;
             if batch.num_rows() == 0 {
                 continue;
             }
+            self.read_timing.batch();
             if builder.is_none() {
                 let layout =
                     KeyLayout::from_schema(batch.schema().as_ref(), &self.pk_columns)
@@ -402,13 +570,17 @@ impl VectorShardIndexBuilder {
                 ));
                 codec = Some(key_codec);
             }
-            let extracted = extract_vector_batch(
-                &batch,
-                codec.as_ref().expect("codec initialized with builder"),
-                &column,
-                dim,
-            )
-            .map_err(|e| RabitqError::Io(format!("extract vectors: {e}")))?;
+            let extracted = self
+                .read_timing
+                .decode(|| {
+                    extract_vector_batch(
+                        &batch,
+                        codec.as_ref().expect("codec initialized with builder"),
+                        &column,
+                        dim,
+                    )
+                })
+                .map_err(|e| RabitqError::Io(format!("extract vectors: {e}")))?;
             total += extracted.ids.len();
             builder
                 .as_mut()
@@ -449,13 +621,22 @@ impl VectorShardIndexBuilder {
         let raw = stream_shard_batches(files, pks, vec![column], options, default_fs);
         let pass2_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let error_slot = Arc::clone(&pass2_error);
+        let pass2_timing = self.read_timing.clone();
         let pass2 = Box::pin(async_stream::stream! {
             let mut raw = Box::pin(raw);
-            while let Some(batch) = raw.next().await {
+            while let Some(batch) = {
+                pass2_timing.begin_read();
+                let next = raw.next().await;
+                pass2_timing.end_read();
+                next
+            } {
                 match batch {
                     Ok(batch) => {
                         if batch.num_rows() == 0 { continue; }
-                        match extract_vector_batch(&batch, &codec, &col2, dim) {
+                        pass2_timing.batch();
+                        match pass2_timing.decode(|| {
+                            extract_vector_batch(&batch, &codec, &col2, dim)
+                        }) {
                             Ok(extracted) if !extracted.ids.is_empty() => yield extracted,
                             Ok(_) => {}
                             Err(error) => {
@@ -678,13 +859,19 @@ impl VectorShardIndexBuilder {
         let mut seen = std::collections::HashSet::new();
         let mut batch_count = 0usize;
         let mut total_vectors = 0usize;
-        while let Some(batch) = stream.next().await {
+        while let Some(batch) = {
+            self.read_timing.begin_read();
+            let next = stream.next().await;
+            self.read_timing.end_read();
+            next
+        } {
             let batch = batch.map_err(|error| {
                 RabitqError::Io(format!("Failed to read incremental stream: {error}"))
             })?;
             if batch.num_rows() == 0 {
                 continue;
             }
+            self.read_timing.batch();
             if codec.is_none() {
                 let layout =
                     KeyLayout::from_schema(batch.schema().as_ref(), &self.pk_columns)
@@ -709,21 +896,26 @@ impl VectorShardIndexBuilder {
             let codec = codec.as_ref().expect("non-empty stream initialized codec");
             // The extractor intentionally omits NULL vectors. All source keys
             // must still mask old indexed copies, just as read_batches does.
-            for key in codec
-                .encode_batch(&batch)
+            for key in self
+                .read_timing
+                .decode(|| codec.encode_batch(&batch))
                 .map_err(|error| RabitqError::Io(format!("source keys: {error}")))?
             {
                 if seen.insert(key.clone()) {
                     source_keys.push(key);
                 }
             }
-            let vectors = extract_vector_batch(
-                &batch,
-                codec,
-                &self.config.column_name,
-                self.config.dim,
-            )
-            .map_err(|error| RabitqError::Io(format!("extract vectors: {error}")))?;
+            let vectors = self
+                .read_timing
+                .decode(|| {
+                    extract_vector_batch(
+                        &batch,
+                        codec,
+                        &self.config.column_name,
+                        self.config.dim,
+                    )
+                })
+                .map_err(|error| RabitqError::Io(format!("extract vectors: {error}")))?;
             batch_count += 1;
             total_vectors += vectors.ids.len();
             builder
