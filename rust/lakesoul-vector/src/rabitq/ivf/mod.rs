@@ -4226,9 +4226,17 @@ impl PreparedInsert {
         let config = RabitqConfig::new(index.ex_bits + 1);
         let metric = index.metric;
         let mut ids = batch.ids.into_iter();
+        // Env-gated phase timing for per-insert attribution; the marks wrap the
+        // existing statements unchanged and never alter behaviour.
+        let timing = std::env::var_os("LAKESOUL_VECTOR_INSERT_TIMING").is_some();
+        let mut rotate_us = 0u128;
+        let mut assign_us = 0u128;
+        let mut group_us = 0u128;
+        let mut quantize_us = 0u128;
         for start in (0..n).step_by(INSERT_SUB_CHUNK) {
             let count = (n - start).min(INSERT_SUB_CHUNK);
             self.rotated.resize(count * padded_dim, 0.0);
+            let t_rotate = std::time::Instant::now();
             self.rotated
                 .par_chunks_mut(padded_dim)
                 .enumerate()
@@ -4238,6 +4246,8 @@ impl PreparedInsert {
                         .rotator
                         .rotate_into(&batch.vectors[offset..offset + dim], output);
                 });
+            rotate_us += t_rotate.elapsed().as_micros();
+            let t_assign = std::time::Instant::now();
             assign_batch_to_centroids_into(
                 &self.rotated,
                 count,
@@ -4250,9 +4260,13 @@ impl PreparedInsert {
                 &mut self.dot_products,
                 &mut self.norms,
             );
+            assign_us += t_assign.elapsed().as_micros();
+            let t_group = std::time::Instant::now();
             for (i, id) in ids.by_ref().take(count).enumerate() {
                 self.groups[self.assignments[i]].push((i, id));
             }
+            group_us += t_group.elapsed().as_micros();
+            let t_quantize = std::time::Instant::now();
             let rotated = &self.rotated;
             index
                 .clusters
@@ -4284,9 +4298,22 @@ impl PreparedInsert {
                         }
                     }
                 });
+            quantize_us += t_quantize.elapsed().as_micros();
             self.release_excess_routing_capacity();
         }
         index.live_vectors += n;
+        if timing {
+            println!(
+                "VECTOR_INSERT_PHASE n={} padded_dim={} rotate_us={} assign_us={} group_us={} quantize_us={} total_us={}",
+                n,
+                padded_dim,
+                rotate_us,
+                assign_us,
+                group_us,
+                quantize_us,
+                rotate_us + assign_us + group_us + quantize_us
+            );
+        }
     }
 }
 
