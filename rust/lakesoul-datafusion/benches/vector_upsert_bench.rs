@@ -1787,6 +1787,7 @@ async fn run_execute_case(
         // committed data; do not retry or perform a second index refresh.
         // Metric snapshots bracket the call but are taken outside its timer.
         let metrics_before = bench_metric_snapshot();
+        let io_before = vector_io_accounting_enabled().then(vector_io_snapshot);
         let t = Instant::now();
         let api_error = if a.writers <= 1 {
             table
@@ -1819,6 +1820,19 @@ async fn run_execute_case(
                 .find_map(|outcome| outcome.as_ref().err().map(|error| error.to_string()))
         };
         let api_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let io_write =
+            io_before.map(|before| VectorIoSnapshot::delta(vector_io_snapshot(), before));
+        let io_write_json = io_write.map(|io| {
+            let rows = change.ids.len().max(1) as f64;
+            json!({
+                "gets": io.gets, "heads": io.heads, "ranges": io.ranges,
+                "lists": io.lists, "puts": io.puts, "deletes": io.deletes,
+                "get_bytes": io.get_bytes, "put_bytes": io.put_bytes,
+                "segment_gets": io.segment_gets, "segment_bytes": io.segment_bytes,
+                "other_gets": io.other_gets, "other_bytes": io.other_bytes,
+                "put_bytes_per_input_row": io.put_bytes as f64 / rows,
+            })
+        });
         // This is the public API return boundary, deliberately not advertised
         // as the Native commit timestamp. Diagnostics/verification come later.
         let ack_started = Instant::now();
@@ -1880,6 +1894,7 @@ async fn run_execute_case(
             "active_metadata_ms_excluded": active_metadata_ms,
             "active_data_files": if a.drain_final_ms.is_some() { None } else { active.as_ref().ok().map(Vec::len) },
             "active_metadata_error": active.as_ref().err(),
+            "io_write": io_write_json,
             "index_before": last_index_state, "index_after": state.as_ref().ok(),
             "index_metadata_error": state.as_ref().err(), "memory": process_memory(),
         }))?;

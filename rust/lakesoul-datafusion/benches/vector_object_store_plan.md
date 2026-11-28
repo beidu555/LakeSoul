@@ -126,6 +126,21 @@
 3. 预注册门槛（GET −30% 且 recall 保持）未满足 → **产品代码回滚**，结论与数据保留（见 `FINAL-VALIDATION-PHASE5-ROUND3.json`）；
 4. 启示：本 bench 的随机高斯数据区分度低，20% 窗口天然保留几乎所有 cluster；后续若要重试该方向，应先在**真实 embedding 分布**上评估窗口，或把窗口与 `nprobe` 上限、recall 目标联动，而不是在随机数据上定参数。
 
+### 3.7 写放大基线（P0-0 补齐，2026-11-28，MinIO）
+
+给 bench 的每个 `execute_upsert` 轮次加了 IO 快照（`io_write`：PUT 次数/字节、GET/segment GET、每输入行 PUT 字节）。cache off、n=2000、dim=64、batch=500、nlist=16、nprobe=8：
+
+| 轮次 | 输入行 | PUT 次数 | PUT 字节 | PUT B/行 | GET 次数 | segment GET | API 耗时 |
+|---|---|---|---|---|---|---|---|
+| 0（bootstrap） | 2000 | 16 | 220,768 | 110.4 | 1 | 0 | 150.4 ms |
+| 1..4（增量 upsert） | 500 | **17** | **~68.5 KB** | **137.0** | 17 | **16** | 70–78 ms |
+
+**发现**：
+1. **写字节放大不是问题**：增量 upsert 每行仅约 137 B（向量原始 4×64=256 B/行），说明量化码与压缩生效；
+2. **请求数放大是问题**：每次 500 行 upsert 产生 **17 次 PUT**（16 个 dirty cluster 各一个 segment + 1 个数据/其它对象），对象平均仅约 4 KB —— S3 上请求成本与尾延迟的主要来源；
+3. **写前读放大**：每次增量 upsert 还要 **16 次 segment GET**（读取被更新 cluster 的既有 segment 才能合并/替换编码 run），加上 1 次其它 GET ≈ 17 次读——写放大在"请求"维度约为逻辑写入的 6–7 倍；
+4. 下一步优先级：先查清这 16 次 segment GET 是否**必要**（能否 append-only 追加 run 而不读旧 segment，或只读取必需的头部/索引），再考虑请求合并（受 `index_shard` 语义约束）。
+
 ## 4. 测量方案
 
 - **环境**：本地 MinIO（`127.0.0.1:9000`，仓库里已有端到端示例）+ 本地 PostgreSQL 元数据库；同一 binary、同一数据规模。
