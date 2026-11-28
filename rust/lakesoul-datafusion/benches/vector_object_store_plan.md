@@ -197,6 +197,23 @@
    - 窗口外的缓存预热读纳入观测（请求成本）并考虑按 S3 预算限速。
 5. 门槛（下一轮）：增量 upsert 窗口内 **data 读字节 −50%**（440 KB → ≤220 KB）或 data GET 6→≤3、PUT 不增加、索引覆盖/recall 不变、门禁全绿；不达标回滚。
 
+### 3.11 eager vs lazy 读路径在对象存储上的对比（n=20000，nlist=64，nprobe=8）
+
+| 模式 | cache | 首查询 GET / 字节 | 稳态 GET/查询 | 稳态字节/查询 | recall@10 |
+|---|---|---|---|---|---|
+| **eager（默认 Auto）** | on | 64 / 2,139,232 B | **0** | 0 | 0.2 / 0.475 |
+| **lazy（`LAKESOUL_VECTOR_LAZY_INDEX=1`）** | on | 72 / **287,392 B** | **3.88 / 8.5** | 135,167 / 297,824 B | 同上 |
+| eager | off | 96.5 / 3,339,504 B | 96.5 | 3,339,504 B | 0.344 |
+| lazy | off | 44.25 / 487,320 B | 44.25 | 487,320 B | 0.344 |
+| lazy + cluster cache 512 MiB | on | 72 / 287,392 B | **3.88（不变）** | 135,167 B | — |
+
+**结论**：
+1. **eager 是"一次装下整个 shard"**：冷查询 64 GET / 2.1 MB（≈ 全部 cluster），之后稳态 **0 读**——长会话/稳定实例下最优；
+2. **lazy 冷启动字节少 7.5×**（287 KB vs 2.1 MB，GET 数相近），但稳态每查询仍有 **3.9–8.5 次 GET / 135–298 KB**，来自 **pending tail 扫描**（把 cluster cache 调到 512 MiB 无变化，排除 cluster cache miss）；
+3. 关掉 cache 时 lazy 也比 eager 少 2.2× 请求 / 6.9× 字节——**短会话/Serverless/频繁换 pod 的场景应选 lazy**；长会话保持 eager 默认；
+4. lazy 稳态的 tail 读受 `LAKESOUL_VECTOR_TAIL_MAX_FILES(8) / TAIL_MAX_BYTES(16 MiB) / TAIL_MAX_ROWS(4096) / TAIL_MAX_DECODED_BYTES` 约束，S3 上可按请求预算调小；
+5. 不能简单改默认：两种模式的优劣取决于会话生命周期，属于部署选择而非全局最优，保持默认不变，写入部署指南。
+
 ## 4. 测量方案
 
 - **环境**：本地 MinIO（`127.0.0.1:9000`，仓库里已有端到端示例）+ 本地 PostgreSQL 元数据库；同一 binary、同一数据规模。
