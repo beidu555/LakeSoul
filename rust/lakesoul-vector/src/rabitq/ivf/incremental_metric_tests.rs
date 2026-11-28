@@ -442,3 +442,106 @@ async fn multi_delta_versions_keep_metric_recall() {
         );
     }
 }
+
+/// Production construction order: the base is written through the bounded
+/// chunk flusher (as `build_fresh_streaming` does) and the deltas are appended
+/// afterwards.  Mirrors a multi-commit import at the per-shard shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_base_plus_deltas_keep_metric_recall() {
+    let dim = 200usize;
+    let nlist = 64usize;
+    let mut rng = StdRng::seed_from_u64(93);
+    let base: Vec<Vec<f32>> = (0..100).map(|_| unit_vector(&mut rng, dim)).collect();
+    let deltas: Vec<Vec<Vec<f32>>> = (0..4)
+        .map(|_| (0..100).map(|_| unit_vector(&mut rng, dim)).collect())
+        .collect();
+    for metric in [Metric::L2, Metric::InnerProduct] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = format!("streaming-base-{metric:?}");
+        let istore = IndexStore::new(Arc::clone(&store), prefix.clone());
+        let mut builder = IvfRabitqBuilder::new(
+            dim,
+            nlist,
+            7,
+            metric,
+            RotatorType::FhtKacRotator,
+            7,
+            true,
+            7,
+        );
+        let mut stream_batches = Vec::new();
+        for start in (0..base.len()).step_by(32) {
+            let end = (start + 32).min(base.len());
+            let batch = make_batch(start..end, &base[start..end]);
+            builder.insert_batch(batch.clone()).unwrap();
+            stream_batches.push(batch);
+        }
+        let (index, mut segments) = builder
+            .build_with_chunk_flush(
+                || futures::stream::iter(stream_batches.clone()),
+                IndexStore::new(Arc::clone(&store), prefix.clone()),
+                1024,
+            )
+            .await
+            .unwrap();
+        let mut header = index.index_header();
+        let mut offset = base.len();
+        for delta in &deltas {
+            let mut incremental = IvfRabitqBuilder::load(&istore, &header, &segments)
+                .await
+                .unwrap();
+            incremental
+                .insert_batch(make_batch(offset..offset + delta.len(), delta))
+                .unwrap();
+            let (delta_header, delta_segments) =
+                incremental.flush(&istore).await.unwrap();
+            header = delta_header;
+            segments.extend(delta_segments);
+            offset += delta.len();
+        }
+        let loaded = IvfRabitqIndex::load_from_segments(&istore, &header, &segments)
+            .await
+            .unwrap();
+        let mut all = base.clone();
+        for delta in &deltas {
+            all.extend(delta.clone());
+        }
+        let mut hits = 0usize;
+        let mut total = 0usize;
+        for _ in 0..50 {
+            let query = unit_vector(&mut rng, dim);
+            let mut exact: Vec<(usize, f32)> = all
+                .iter()
+                .enumerate()
+                .map(|(i, vector)| {
+                    let score: f32 = match metric {
+                        Metric::L2 => vector
+                            .iter()
+                            .zip(&query)
+                            .map(|(a, b)| (a - b) * (a - b))
+                            .sum::<f32>(),
+                        Metric::InnerProduct => {
+                            -vector.iter().zip(&query).map(|(a, b)| a * b).sum::<f32>()
+                        }
+                    };
+                    (i, score)
+                })
+                .collect();
+            exact.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let truth: Vec<u64> = exact.iter().take(10).map(|(i, _)| *i as u64).collect();
+            let got: Vec<u64> = loaded
+                .search(&query, SearchParams::new(10, nlist))
+                .unwrap()
+                .into_iter()
+                .map(|hit| u64::from_le_bytes(hit.id.as_bytes().try_into().unwrap()))
+                .collect();
+            hits += got.iter().filter(|id| truth.contains(id)).count();
+            total += 10;
+        }
+        eprintln!(
+            "streaming-base {metric:?}: recall@10 = {:.3} segments={}",
+            hits as f64 / total as f64,
+            segments.len()
+        );
+    }
+}
