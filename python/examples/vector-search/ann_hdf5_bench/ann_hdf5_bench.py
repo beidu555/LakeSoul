@@ -182,6 +182,12 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
                 make_batch(list(range(start, end)), base[start:end], vector_type, schema)
             )
             load_ms.append((time.perf_counter() - t0) * 1000.0)
+        # Automatic vector index maintenance runs asynchronously after a
+        # commit; give it time to catch up so this measurement reflects the
+        # maintained index instead of the first commit's index plus exact
+        # fallback scans.
+        if args.settle_seconds > 0:
+            time.sleep(args.settle_seconds)
         result["load"] = {
             "chunks": len(load_ms),
             "total_ms": round(sum(load_ms), 1),
@@ -346,6 +352,12 @@ def main(argv=None):
     parser.add_argument("--metric", default="auto", choices=["auto", "IP", "L2"])
     parser.add_argument("--nlist", type=int, default=None)
     parser.add_argument("--nprobe", type=int, default=None)
+    parser.add_argument(
+        "--settle-seconds",
+        type=float,
+        default=5.0,
+        help="wait for the asynchronous automatic index maintenance after the load",
+    )
     parser.add_argument("--out-dir", default=str(RESULT_DIR))
     args = parser.parse_args(argv)
 
