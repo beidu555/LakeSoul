@@ -25,7 +25,7 @@
 use std::fmt::{Debug, Formatter};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -39,7 +39,7 @@ use object_store::{
     ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions, Result, UploadPart, path::Path,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::{Instrument, Level, Span};
 
 const REQUESTS_TOTAL: &str = "lakesoul_object_store_requests_total";
@@ -118,6 +118,176 @@ fn record_bytes(store: &'static str, operation: &'static str, bytes: u64) {
         "operation" => operation,
     )
     .increment(bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Vector IO accounting
+// ---------------------------------------------------------------------------
+//
+// Process-wide counters for the object-store requests the vector index issues.
+// The vector IO probes need them to report read/write amplification directly
+// (requests and bytes per query / per write) instead of inferring it from the
+// Prometheus metrics they are not connected to. Accounting is opt-in through
+// `LAKESOUL_VECTOR_IO_ACCOUNT`; when the variable is unset the increments are
+// skipped entirely and only one `OnceLock` read is performed per request, so
+// the fast path keeps its behaviour. The counters never influence request
+// options, payloads or results: they only observe requests, which is why they
+// are allowed in production builds at all.
+
+static VECTOR_IO_ACCOUNT: OnceLock<bool> = OnceLock::new();
+
+static VIO_GETS: AtomicU64 = AtomicU64::new(0);
+static VIO_HEADS: AtomicU64 = AtomicU64::new(0);
+static VIO_RANGES: AtomicU64 = AtomicU64::new(0);
+static VIO_LISTS: AtomicU64 = AtomicU64::new(0);
+static VIO_PUTS: AtomicU64 = AtomicU64::new(0);
+static VIO_DELETES: AtomicU64 = AtomicU64::new(0);
+static VIO_GET_BYTES: AtomicU64 = AtomicU64::new(0);
+static VIO_PUT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of the accounted object-store requests.
+///
+/// Counts are process-wide and cumulative; a probe takes one snapshot before
+/// and one after a call and uses [`VectorIoSnapshot::delta`] to attribute the
+/// requests to that call. Bytes are those the wrapper observed: returned
+/// payload bytes for `get`/`get_ranges` and payload bytes for `put`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VectorIoSnapshot {
+    /// `get` requests (excluding `head` and multi-range reads).
+    pub gets: u64,
+    /// `head` requests, which transfer no payload.
+    pub heads: u64,
+    /// Multi-range `get_ranges` requests.
+    pub ranges: u64,
+    /// `list` calls.
+    pub lists: u64,
+    /// `put` requests (including multipart parts).
+    pub puts: u64,
+    /// Individual object deletions.
+    pub deletes: u64,
+    /// Bytes returned by `get` and `get_ranges` payloads.
+    pub get_bytes: u64,
+    /// Bytes uploaded by `put` and its multipart parts.
+    pub put_bytes: u64,
+}
+
+impl VectorIoSnapshot {
+    /// Element-wise difference between two snapshots.
+    pub fn delta(after: Self, before: Self) -> Self {
+        Self {
+            gets: after.gets.saturating_sub(before.gets),
+            heads: after.heads.saturating_sub(before.heads),
+            ranges: after.ranges.saturating_sub(before.ranges),
+            lists: after.lists.saturating_sub(before.lists),
+            puts: after.puts.saturating_sub(before.puts),
+            deletes: after.deletes.saturating_sub(before.deletes),
+            get_bytes: after.get_bytes.saturating_sub(before.get_bytes),
+            put_bytes: after.put_bytes.saturating_sub(before.put_bytes),
+        }
+    }
+
+    /// Requests that transfer or address data (`get` + `head` + `ranges`).
+    pub fn read_requests(&self) -> u64 {
+        self.gets + self.heads + self.ranges
+    }
+
+    /// All accounted requests.
+    pub fn total_requests(&self) -> u64 {
+        self.read_requests() + self.lists + self.puts + self.deletes
+    }
+
+    /// One-line representation used by the probe output.
+    pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\"gets\":{},\"heads\":{},\"ranges\":{},\"lists\":{},",
+                "\"puts\":{},\"deletes\":{},\"get_bytes\":{},\"put_bytes\":{}}}"
+            ),
+            self.gets,
+            self.heads,
+            self.ranges,
+            self.lists,
+            self.puts,
+            self.deletes,
+            self.get_bytes,
+            self.put_bytes,
+        )
+    }
+}
+
+/// Returns whether request accounting is enabled in this process.
+pub fn vector_io_accounting_enabled() -> bool {
+    *VECTOR_IO_ACCOUNT
+        .get_or_init(|| std::env::var_os("LAKESOUL_VECTOR_IO_ACCOUNT").is_some())
+}
+
+/// Returns the current cumulative object-store request accounting.
+pub fn vector_io_snapshot() -> VectorIoSnapshot {
+    VectorIoSnapshot {
+        gets: VIO_GETS.load(Ordering::Relaxed),
+        heads: VIO_HEADS.load(Ordering::Relaxed),
+        ranges: VIO_RANGES.load(Ordering::Relaxed),
+        lists: VIO_LISTS.load(Ordering::Relaxed),
+        puts: VIO_PUTS.load(Ordering::Relaxed),
+        deletes: VIO_DELETES.load(Ordering::Relaxed),
+        get_bytes: VIO_GET_BYTES.load(Ordering::Relaxed),
+        put_bytes: VIO_PUT_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+/// Clears the accounting counters; used by probes between measurement rounds.
+pub fn vector_io_reset() {
+    VIO_GETS.store(0, Ordering::Relaxed);
+    VIO_HEADS.store(0, Ordering::Relaxed);
+    VIO_RANGES.store(0, Ordering::Relaxed);
+    VIO_LISTS.store(0, Ordering::Relaxed);
+    VIO_PUTS.store(0, Ordering::Relaxed);
+    VIO_DELETES.store(0, Ordering::Relaxed);
+    VIO_GET_BYTES.store(0, Ordering::Relaxed);
+    VIO_PUT_BYTES.store(0, Ordering::Relaxed);
+}
+
+fn account_get() {
+    if vector_io_accounting_enabled() {
+        VIO_GETS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn account_head() {
+    if vector_io_accounting_enabled() {
+        VIO_HEADS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn account_ranges() {
+    if vector_io_accounting_enabled() {
+        VIO_RANGES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn account_list() {
+    if vector_io_accounting_enabled() {
+        VIO_LISTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn account_put(bytes: u64) {
+    if vector_io_accounting_enabled() {
+        VIO_PUTS.fetch_add(1, Ordering::Relaxed);
+        VIO_PUT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+fn account_delete() {
+    if vector_io_accounting_enabled() {
+        VIO_DELETES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn account_get_bytes(bytes: u64) {
+    if vector_io_accounting_enabled() {
+        VIO_GET_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
 }
 
 /// Opens the span covering one object store request at `level`.
@@ -257,6 +427,7 @@ impl ObjectStore for MonitoredObjectStore {
         record_span_request(&span, &result);
         if result.is_ok() {
             record_counted_span_bytes(&span, self.kind, "put", bytes);
+            account_put(bytes);
         }
         result
     }
@@ -306,6 +477,11 @@ impl ObjectStore for MonitoredObjectStore {
         record_request(self.kind, operation, started, &result);
         record_span_request(&span, &result);
         result.map(|mut result| {
+            if head {
+                account_head();
+            } else {
+                account_get();
+            }
             let file_payload = matches!(&result.payload, GetResultPayload::File(..));
             if !head {
                 // `range` is the object range the request returned, which is
@@ -319,6 +495,7 @@ impl ObjectStore for MonitoredObjectStore {
                     // that handle and the store's own read path away: account
                     // the range up front.
                     record_counted_span_bytes(&span, self.kind, "get", bytes);
+                    account_get_bytes(bytes);
                 } else {
                     // The wrapper counts the bytes that actually arrive as the
                     // caller consumes them, so the span only reports what the
@@ -353,8 +530,10 @@ impl ObjectStore for MonitoredObjectStore {
         record_request(self.kind, "get_ranges", started, &result);
         record_span_request(&span, &result);
         if let Ok(chunks) = &result {
+            account_ranges();
             let bytes: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
             record_counted_span_bytes(&span, self.kind, "get_ranges", bytes);
+            account_get_bytes(bytes);
         }
         result
     }
@@ -371,6 +550,9 @@ impl ObjectStore for MonitoredObjectStore {
             .delete_stream(locations)
             .map(move |item| {
                 count_request(store, "delete", request_outcome(&item));
+                if item.is_ok() {
+                    account_delete();
+                }
                 record_span_request(&span, &item);
                 item
             })
@@ -383,6 +565,7 @@ impl ObjectStore for MonitoredObjectStore {
             path = ?prefix,
             objects = tracing::field::Empty,
         );
+        account_list();
         Box::pin(InstrumentedListStream {
             inner: self.inner.list(prefix),
             store: self.kind,
@@ -406,6 +589,7 @@ impl ObjectStore for MonitoredObjectStore {
             offset = %offset,
             objects = tracing::field::Empty,
         );
+        account_list();
         Box::pin(InstrumentedListStream {
             inner: self.inner.list_with_offset(prefix, offset),
             store: self.kind,
@@ -430,6 +614,9 @@ impl ObjectStore for MonitoredObjectStore {
             .await;
         record_request(self.kind, "list", started, &result);
         record_span_request(&span, &result);
+        if result.is_ok() {
+            account_list();
+        }
         if let Ok(result) = &result {
             span.record("objects", result.objects.len());
         }
@@ -651,6 +838,7 @@ fn instrument_payload(
                 .map(move |chunk| {
                     if let Ok(bytes) = &chunk {
                         record_bytes(store, "get", bytes.len() as u64);
+                        account_get_bytes(bytes.len() as u64);
                     }
                     chunk
                 })
@@ -1257,6 +1445,83 @@ mod tests {
                 scan_exists, scan_traced,
                 "scan spans with filter {filter}: {traced:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod vector_io_accounting_tests {
+    use super::VectorIoSnapshot;
+
+    #[test]
+    fn delta_attributes_requests_between_snapshots() {
+        let before = VectorIoSnapshot {
+            gets: 2,
+            heads: 1,
+            ranges: 30,
+            lists: 1,
+            puts: 4,
+            deletes: 0,
+            get_bytes: 1_000,
+            put_bytes: 2_000,
+        };
+        let after = VectorIoSnapshot {
+            gets: 5,
+            heads: 3,
+            ranges: 40,
+            lists: 2,
+            puts: 6,
+            deletes: 7,
+            get_bytes: 4_500,
+            put_bytes: 5_000,
+        };
+        let delta = VectorIoSnapshot::delta(after, before);
+        assert_eq!(delta.gets, 3);
+        assert_eq!(delta.heads, 2);
+        assert_eq!(delta.ranges, 10);
+        assert_eq!(delta.lists, 1);
+        assert_eq!(delta.puts, 2);
+        assert_eq!(delta.deletes, 7);
+        assert_eq!(delta.get_bytes, 3_500);
+        assert_eq!(delta.put_bytes, 3_000);
+        assert_eq!(delta.read_requests(), 15);
+        assert_eq!(delta.total_requests(), 25);
+    }
+
+    #[test]
+    fn delta_saturates_when_the_counters_were_reset() {
+        let before = VectorIoSnapshot {
+            gets: 9,
+            ..Default::default()
+        };
+        let delta = VectorIoSnapshot::delta(VectorIoSnapshot::default(), before);
+        assert_eq!(delta.gets, 0);
+    }
+
+    #[test]
+    fn json_render_has_every_field() {
+        let snapshot = VectorIoSnapshot {
+            gets: 1,
+            heads: 2,
+            ranges: 3,
+            lists: 4,
+            puts: 5,
+            deletes: 6,
+            get_bytes: 7,
+            put_bytes: 8,
+        };
+        let rendered = snapshot.to_json();
+        for key in [
+            "\"gets\":1",
+            "\"heads\":2",
+            "\"ranges\":3",
+            "\"lists\":4",
+            "\"puts\":5",
+            "\"deletes\":6",
+            "\"get_bytes\":7",
+            "\"put_bytes\":8",
+        ] {
+            assert!(rendered.contains(key), "missing {key} in {rendered}");
         }
     }
 }
