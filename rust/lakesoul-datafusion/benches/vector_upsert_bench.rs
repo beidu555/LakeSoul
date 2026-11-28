@@ -37,7 +37,8 @@ use lakesoul_datafusion::vector_index::{
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_io::index::prefix::derive_index_prefixes;
 use lakesoul_io::object_store_metrics::{
-    VectorIoSnapshot, vector_io_accounting_enabled, vector_io_snapshot,
+    VectorIoSnapshot, vector_io_accounting_enabled, vector_io_paths_enabled,
+    vector_io_snapshot, vector_io_take_paths,
 };
 use lakesoul_io::writer::async_writer::FlushOutput;
 use lakesoul_metadata::index_catalog::VectorCatalog;
@@ -1827,6 +1828,15 @@ async fn run_execute_case(
         let api_ms = t.elapsed().as_secs_f64() * 1000.0;
         let io_write =
             io_before.map(|before| VectorIoSnapshot::delta(vector_io_snapshot(), before));
+        let read_paths_json = if vector_io_paths_enabled() {
+            let paths: Vec<_> = vector_io_take_paths()
+                .into_iter()
+                .map(|(path, bytes)| json!({"path": path, "bytes": bytes}))
+                .collect();
+            json!(paths)
+        } else {
+            Value::Null
+        };
         let io_write_json = io_write.map(|io| {
             let rows = change.ids.len().max(1) as f64;
             json!({
@@ -1900,7 +1910,7 @@ async fn run_execute_case(
             "active_metadata_ms_excluded": active_metadata_ms,
             "active_data_files": if a.drain_final_ms.is_some() { None } else { active.as_ref().ok().map(Vec::len) },
             "active_metadata_error": active.as_ref().err(),
-            "io_write": io_write_json,
+            "io_write": io_write_json, "io_read_paths": read_paths_json,
             "index_before": last_index_state, "index_after": state.as_ref().ok(),
             "index_metadata_error": state.as_ref().err(), "memory": process_memory(),
         }))?;
