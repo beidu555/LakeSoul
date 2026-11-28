@@ -1,0 +1,79 @@
+{
+  "dataset": "glove",
+  "group": "large",
+  "nlist": 256,
+  "nprobe": 16,
+  "base_size": 50000,
+  "batch": 2000,
+  "rounds": 5,
+  "dim": 200,
+  "metric": "IP",
+  "filesystem": "local",
+  "create_table_ms": 2.0,
+  "load": {
+    "chunks": 25,
+    "total_ms": 30569.2,
+    "p50_ms": 1249.4,
+    "p95_ms": 1341.3,
+    "rows_per_s": 1635.6
+  },
+  "search_after_load": {
+    "queries": 200,
+    "p50_ms": 241.99,
+    "p95_ms": 270.34,
+    "qps": 4.11,
+    "recall_at_10": 0.013
+  },
+  "upsert": {
+    "rounds": 5,
+    "batch": 2000,
+    "p50_ms": 1397.1,
+    "p95_ms": 1425.5,
+    "total_ms": 6992.2,
+    "rows_per_s": 1430.2
+  },
+  "search_after_upserts": {
+    "queries": 200,
+    "p50_ms": 298.57,
+    "p95_ms": 324.8,
+    "qps": 3.35,
+    "recall_at_10": 0.013
+  },
+  "rebuild": {
+    "elapsed_ms": 4523.5,
+    "summary": {
+      "status": "ok",
+      "table_name": "ann_bench_glove_large_ip",
+      "columns": [
+        "vec"
+      ],
+      "results": [
+        {
+          "status": "ok",
+          "table_name": "ann_bench_glove_large_ip",
+          "partitions_total": 1,
+          "partitions_processed": 1,
+          "details": [
+            {
+              "status": "ok",
+              "shards_total": 4,
+              "shards_succeeded": 4,
+              "table_path": "/tmp/lakesoul-ann-bench/glove-large-IP-1795880946",
+              "partition_desc": "-5",
+              "vector_column": "vec"
+            }
+          ],
+          "vector_column": "vec"
+        }
+      ]
+    }
+  },
+  "search_after_rebuild": {
+    "queries": 200,
+    "p50_ms": 10.83,
+    "p95_ms": 11.51,
+    "qps": 83.17,
+    "recall_at_10": 0.808
+  },
+  "cleaned": true
+}

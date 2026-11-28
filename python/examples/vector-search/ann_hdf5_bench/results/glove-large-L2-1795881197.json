@@ -1,0 +1,79 @@
+{
+  "dataset": "glove",
+  "group": "large",
+  "nlist": 256,
+  "nprobe": 16,
+  "base_size": 50000,
+  "batch": 2000,
+  "rounds": 5,
+  "dim": 200,
+  "metric": "L2",
+  "filesystem": "local",
+  "create_table_ms": 1.8,
+  "load": {
+    "chunks": 25,
+    "total_ms": 30621.5,
+    "p50_ms": 1220.7,
+    "p95_ms": 1338.9,
+    "rows_per_s": 1632.8
+  },
+  "search_after_load": {
+    "queries": 200,
+    "p50_ms": 267.48,
+    "p95_ms": 282.87,
+    "qps": 3.71,
+    "recall_at_10": 0.929
+  },
+  "upsert": {
+    "rounds": 5,
+    "batch": 2000,
+    "p50_ms": 1417.0,
+    "p95_ms": 1454.2,
+    "total_ms": 7087.0,
+    "rows_per_s": 1411.0
+  },
+  "search_after_upserts": {
+    "queries": 200,
+    "p50_ms": 323.17,
+    "p95_ms": 335.69,
+    "qps": 3.08,
+    "recall_at_10": 0.925
+  },
+  "rebuild": {
+    "elapsed_ms": 4591.7,
+    "summary": {
+      "status": "ok",
+      "table_name": "ann_bench_glove_large_l2",
+      "columns": [
+        "vec"
+      ],
+      "results": [
+        {
+          "status": "ok",
+          "table_name": "ann_bench_glove_large_l2",
+          "partitions_total": 1,
+          "partitions_processed": 1,
+          "details": [
+            {
+              "status": "ok",
+              "shards_total": 4,
+              "shards_succeeded": 4,
+              "table_path": "/tmp/lakesoul-ann-bench/glove-large-L2-1795881197",
+              "partition_desc": "-5",
+              "vector_column": "vec"
+            }
+          ],
+          "vector_column": "vec"
+        }
+      ]
+    }
+  },
+  "search_after_rebuild": {
+    "queries": 200,
+    "p50_ms": 11.04,
+    "p95_ms": 13.32,
+    "qps": 80.75,
+    "recall_at_10": 0.738
+  },
+  "cleaned": true
+}
