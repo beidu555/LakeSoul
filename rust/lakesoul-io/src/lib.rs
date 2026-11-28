@@ -73,9 +73,7 @@ pub mod filter;
 pub mod helpers;
 pub mod index;
 pub mod object_store;
-
 pub mod object_store_metrics;
-pub(crate) mod object_store_read_cache;
 pub mod physical_plan;
 pub mod pk_locator;
 pub mod reader;

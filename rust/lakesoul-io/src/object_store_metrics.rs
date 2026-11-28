@@ -33,11 +33,11 @@ use crate::cache::stats::{SCHEMA_INFERENCE_TIMING, SchemaInferenceTiming};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt};
 use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
-    MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult, RenameOptions, Result, UploadPart, path::Path,
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
+    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    RenameOptions, Result, UploadPart, path::Path,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::{Instrument, Level, Span};
@@ -632,144 +632,6 @@ impl ObjectStore for MonitoredObjectStore {
         // `get`.
         let head = options.head;
         let operation = if head { "head" } else { "get" };
-        // Read-through cache for small bounded ranges of immutable data and
-        // segment objects. A hit never reaches the inner store, which is the
-        // repeated-header-request pattern an object store charges for.
-        let requested_range = match &options.range {
-            Some(GetRange::Bounded(range)) => Some(range.clone()),
-            _ => None,
-        };
-        if !head {
-            let class = read_class(location);
-            if matches!(class, ReadClass::Seg | ReadClass::Data) {
-                if let (Some(range), Some(cache)) =
-                    (&requested_range, crate::object_store_read_cache::global())
-                {
-                    if cache.eligible(range) {
-                        let store = Arc::as_ptr(&self.inner) as *const () as usize;
-                        if let Some(entry) = cache.get(store, location, range) {
-                            let bytes = entry.bytes.clone();
-                            let payload = GetResultPayload::Stream(
-                                futures::stream::once(async move { Ok(bytes) }).boxed(),
-                            );
-                            return Ok(GetResult {
-                                payload,
-                                meta: entry.meta.clone(),
-                                range: range.clone(),
-                                attributes: entry.attributes.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        // Small immutable data files are fetched whole: several readers open
-        // the same fresh Vortex file in one write and each pays for its own
-        // header request, while the index builder reads the payload anyway.
-        // One HEAD teaches the size; files above the whole-object cap keep the
-        // ordinary ranged path.
-        if !head && matches!(read_class(location), ReadClass::Data) {
-            if let (Some(range), Some(cache)) =
-                (&requested_range, crate::object_store_read_cache::global())
-            {
-                let store_id = Arc::as_ptr(&self.inner) as *const () as usize;
-                let attempts = cache.note_attempt(store_id, location);
-                if attempts >= 2
-                    && range.end - range.start
-                        >= crate::object_store_read_cache::WHOLE_OBJECT_MIN_RANGE_BYTES
-                {
-                    let store = Arc::as_ptr(&self.inner) as *const () as usize;
-                    let size = match cache.object_size(store, location) {
-                        Some(size) => Some(size),
-                        None => {
-                            let head_started = Instant::now();
-                            let head_opts = GetOptions {
-                                head: true,
-                                ..Default::default()
-                            };
-                            let head_result =
-                                self.inner.get_opts(location, head_opts).await;
-                            record_request(self.kind, "head", head_started, &head_result);
-                            if head_result.is_ok() {
-                                account_head();
-                            }
-                            if let Ok(result) = &head_result {
-                                cache.put_object_size(store, location, result.meta.size);
-                            }
-                            head_result.ok().map(|result| result.meta.size)
-                        }
-                    };
-                    if let Some(size) = size {
-                        if size > 0
-                            && size
-                                <= crate::object_store_read_cache::WHOLE_OBJECT_MAX_BYTES
-                        {
-                            if let Some(entry) =
-                                cache.object_range(store, location, range)
-                            {
-                                let bytes = entry.bytes.clone();
-                                let payload = GetResultPayload::Stream(
-                                    futures::stream::once(async move { Ok(bytes) })
-                                        .boxed(),
-                                );
-                                return Ok(GetResult {
-                                    payload,
-                                    meta: entry.meta.clone(),
-                                    range: range.clone(),
-                                    attributes: entry.attributes.clone(),
-                                });
-                            }
-                            let started = Instant::now();
-                            let full = self
-                                .inner
-                                .get_opts(location, GetOptions::default())
-                                .await;
-                            record_request(self.kind, "get", started, &full);
-                            if full.is_ok() {
-                                account_get(location);
-                            }
-                            if let Ok(full) = full {
-                                let meta = full.meta.clone();
-                                let attributes = full.attributes.clone();
-                                let bytes = full.bytes().await?;
-                                record_bytes(self.kind, "get", bytes.len() as u64);
-                                account_get_bytes_kind(
-                                    ReadClass::Data,
-                                    bytes.len() as u64,
-                                );
-                                record_read_path(location, bytes.len() as u64);
-                                cache.put_object(
-                                    store,
-                                    location,
-                                    crate::object_store_read_cache::CachedObject {
-                                        bytes: bytes.clone(),
-                                        meta: meta.clone(),
-                                        attributes: attributes.clone(),
-                                    },
-                                );
-                                if range.end <= bytes.len() as u64 {
-                                    let (slice_start, slice_end) =
-                                        (range.start as usize, range.end as usize);
-                                    let payload = GetResultPayload::Stream(
-                                        futures::stream::once(async move {
-                                            Ok(bytes.slice(slice_start..slice_end))
-                                        })
-                                        .boxed(),
-                                    );
-                                    let answered = slice_start as u64..slice_end as u64;
-                                    return Ok(GetResult {
-                                        payload,
-                                        meta,
-                                        range: answered,
-                                        attributes,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
         let started = Instant::now();
         let span = if head {
             request_span!(Level::DEBUG, "object_store_head", store = self.kind, path = %location)
@@ -783,86 +645,40 @@ impl ObjectStore for MonitoredObjectStore {
             .await;
         record_request(self.kind, operation, started, &result);
         record_span_request(&span, &result);
-        let mut result = match result {
-            Ok(result) => result,
-            Err(error) => return Err(error),
-        };
-        if head {
-            account_head();
-        } else {
-            account_get(location);
-            record_read_path(location, result.range.end - result.range.start);
-        }
-        let file_payload = matches!(&result.payload, GetResultPayload::File(..));
-        if !head {
-            // `range` is the object range the request returned, which is the
-            // size of the read even when the payload is streamed past the end
-            // of the span. Note `head` also returns a whole-object `File`
-            // payload while transferring nothing.
-            let bytes = result.range.end - result.range.start;
-            if file_payload {
-                // A `File` payload hands the caller a file handle, so it cannot
-                // be swapped for a counting stream without giving that handle
-                // and the store's own read path away: account the range up
-                // front.
-                record_counted_span_bytes(&span, self.kind, "get", bytes);
-                account_get_bytes(location, bytes);
+        result.map(|mut result| {
+            if head {
+                account_head();
             } else {
-                // The wrapper counts the bytes that actually arrive as the
-                // caller consumes them, so the span only reports what the
-                // request returned.
-                record_span_bytes(&span, bytes);
+                account_get(location);
+                record_read_path(location, result.range.end - result.range.start);
             }
-        }
-        let class = read_class(location);
-        if !head && !file_payload {
-            if let Some(range) = requested_range {
-                if let Some(cache) = crate::object_store_read_cache::global() {
-                    if cache.eligible(&range)
-                        && matches!(class, ReadClass::Seg | ReadClass::Data)
-                    {
-                        let payload = std::mem::replace(
-                            &mut result.payload,
-                            GetResultPayload::Stream(futures::stream::empty().boxed()),
-                        );
-                        if let GetResultPayload::Stream(stream) = payload {
-                            let collected: Vec<u8> = TryStreamExt::try_fold(
-                                stream,
-                                Vec::new(),
-                                |mut acc, chunk| async move {
-                                    acc.extend_from_slice(&chunk);
-                                    Ok(acc)
-                                },
-                            )
-                            .await?;
-                            let bytes = Bytes::from(collected);
-                            let store = Arc::as_ptr(&self.inner) as *const () as usize;
-                            cache.put(
-                                store,
-                                location,
-                                &range,
-                                crate::object_store_read_cache::CachedRange {
-                                    bytes: bytes.clone(),
-                                    meta: result.meta.clone(),
-                                    attributes: result.attributes.clone(),
-                                },
-                            );
-                            record_bytes(self.kind, "get", bytes.len() as u64);
-                            account_get_bytes_kind(class, bytes.len() as u64);
-                            result.payload = GetResultPayload::Stream(
-                                futures::stream::once(async move { Ok(bytes) }).boxed(),
-                            );
-                            return Ok(result);
-                        }
-                        // Non-stream payloads cannot be buffered here; fall
-                        // through to the ordinary instrumented path.
-                        result.payload = payload;
-                    }
+            let file_payload = matches!(&result.payload, GetResultPayload::File(..));
+            if !head {
+                // `range` is the object range the request returned, which is
+                // the size of the read even when the payload is streamed past
+                // the end of the span. Note `head` also returns a whole-object
+                // `File` payload while transferring nothing.
+                let bytes = result.range.end - result.range.start;
+                if file_payload {
+                    // A `File` payload hands the caller a file handle, so it
+                    // cannot be swapped for a counting stream without giving
+                    // that handle and the store's own read path away: account
+                    // the range up front.
+                    record_counted_span_bytes(&span, self.kind, "get", bytes);
+                    account_get_bytes(location, bytes);
+                } else {
+                    // The wrapper counts the bytes that actually arrive as the
+                    // caller consumes them, so the span only reports what the
+                    // request returned.
+                    record_span_bytes(&span, bytes);
                 }
             }
-            result.payload = instrument_payload(result.payload, self.kind, class);
-        }
-        Ok(result)
+            if !file_payload {
+                result.payload =
+                    instrument_payload(result.payload, self.kind, read_class(location));
+            }
+            result
+        })
     }
 
     async fn get_ranges(
