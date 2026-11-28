@@ -355,7 +355,12 @@ impl PendingTail {
             .zip(self.vectors.chunks_exact(self.dim))
             .map(|(key, vector)| {
                 let score = if ip {
-                    vector.iter().zip(query).map(|(x, y)| x * y).sum()
+                    // Match the index hit convention (`dot - 1`, larger is
+                    // closer) so the pending rows and the index candidates can
+                    // be ranked in one map.
+                    lakesoul_vector::rabitq::ip_index_score(
+                        vector.iter().zip(query).map(|(x, y)| x * y).sum(),
+                    )
                 } else {
                     vector
                         .iter()
@@ -592,9 +597,15 @@ mod tests {
         let l2 = tail.scores(&[1.0, 1.0], "L2", 1).unwrap();
         assert_eq!(l2[0].key, a);
         assert_eq!(l2[0].score, 1.0);
+        // The IP index reports `dot - 1` as its raw score, so the exact tail
+        // must use the same convention: merging a raw `dot` here would rank
+        // every pending row above every indexed row.
         let ip = tail.scores(&[1.0, 1.0], "IP", 1).unwrap();
         assert_eq!(ip[0].key, b);
-        assert_eq!(ip[0].score, 3.0);
+        assert_eq!(
+            ip[0].score,
+            3.0 - lakesoul_vector::rabitq::IP_INDEX_SCORE_OFFSET
+        );
         assert_eq!(tail.excluded.len(), 3);
         assert!(tail.excluded.contains(&null));
     }
