@@ -1,56 +1,56 @@
 {
-  "dataset": "deep",
-  "group": "small",
-  "nlist": 64,
-  "nprobe": 8,
+  "dataset": "glove",
+  "group": "large",
+  "nlist": 256,
+  "nprobe": 16,
   "base_size": 50000,
   "batch": 2000,
   "rounds": 5,
-  "dim": 96,
+  "dim": 200,
   "metric": "IP",
   "filesystem": "local",
-  "create_table_ms": 1.7,
+  "create_table_ms": 1.2,
   "load": {
     "chunks": 25,
-    "total_ms": 5571.5,
-    "p50_ms": 219.8,
-    "p95_ms": 302.0,
-    "rows_per_s": 8974.3
+    "total_ms": 8835.5,
+    "p50_ms": 349.1,
+    "p95_ms": 464.0,
+    "rows_per_s": 5659.0
   },
   "search_after_load": {
     "queries": 200,
-    "p50_ms": 36.3,
-    "p95_ms": 39.1,
-    "qps": 26.75,
-    "recall_at_10": 0.914
+    "p50_ms": 63.3,
+    "p95_ms": 70.4,
+    "qps": 15.6,
+    "recall_at_10": 0.792
   },
   "upsert": {
     "rounds": 5,
     "batch": 2000,
-    "p50_ms": 334.3,
-    "p95_ms": 353.7,
-    "total_ms": 1679.5,
-    "rows_per_s": 5954.2
+    "p50_ms": 465.6,
+    "p95_ms": 628.4,
+    "total_ms": 2608.3,
+    "rows_per_s": 3834.0
   },
   "search_after_upserts": {
     "queries": 200,
-    "p50_ms": 42.0,
-    "p95_ms": 45.59,
-    "qps": 23.56,
-    "recall_at_10": 0.906
+    "p50_ms": 74.97,
+    "p95_ms": 79.77,
+    "qps": 13.19,
+    "recall_at_10": 0.783
   },
   "rebuild": {
-    "elapsed_ms": 407.8,
+    "elapsed_ms": 1011.9,
     "summary": {
       "status": "ok",
-      "table_name": "ann_bench_deep_small_ip",
+      "table_name": "ann_bench_glove_large_ip",
       "columns": [
         "vec"
       ],
       "results": [
         {
           "status": "ok",
-          "table_name": "ann_bench_deep_small_ip",
+          "table_name": "ann_bench_glove_large_ip",
           "partitions_total": 1,
           "partitions_processed": 1,
           "details": [
@@ -58,7 +58,7 @@
               "status": "ok",
               "shards_total": 4,
               "shards_succeeded": 4,
-              "table_path": "/tmp/lakesoul-ann-bench/deep-small-IP-1795889855",
+              "table_path": "/tmp/lakesoul-ann-bench/glove-large-IP-1795891074",
               "partition_desc": "-5",
               "vector_column": "vec"
             }
@@ -70,10 +70,10 @@
   },
   "search_after_rebuild": {
     "queries": 200,
-    "p50_ms": 2.68,
-    "p95_ms": 2.77,
-    "qps": 352.13,
-    "recall_at_10": 0.937
+    "p50_ms": 3.27,
+    "p95_ms": 3.39,
+    "qps": 273.4,
+    "recall_at_10": 0.808
   },
   "cleaned": true
 }
