@@ -1,0 +1,61 @@
+# 向量检索在对象存储（S3）上的读/写放大治理：分支计划
+
+> 分支：`feature/object-store-vector-io`，从 `refine_upsert`（tip `86f4b3e3`，基于 `origin/main`）切出。
+> 参考：`Nova`（PVLDB 19:4453）与 `RESEARCH-COMPACTION-SURVEY.md` 的分析（见 `.git/vector-maintenance/round72-auto-vector-gc/`）。
+
+## 1. 目标
+
+在不改变 LakeSoul 湖仓语义（DATA 格式、事务/快照、MOR/CDC、schema evolution/time travel、并发写与索引对外语义）的前提下，
+降低**对象存储（S3/OSS/MinIO）**上向量检索的：
+
+- **读放大**：每查询的 GET 次数、传输字节、元数据读取次数；
+- **写放大**：每次写入/合并的 PUT 次数与字节、对象数增量、manifest 改写量。
+
+硬性质量约束沿用既有标准：**ANN 0.975 / MOR 1.0 / index-only 路径不变**，写 P50/P95 不恶化，权威门禁全绿。
+
+## 2. 放大指标（先定义再优化）
+
+| 类别 | 指标 | 采集方式（计划） |
+|---|---|---|
+| 读 | 每查询 GET/HEAD 次数、传输字节、range 读取次数、缓存命中率 | 对象存储客户端包装计数器 + probe 汇总 |
+| 读 | P50/P95/P99 查询延迟、首次字节时间 | probe/bench |
+| 写 | 每逻辑写入的 PUT 次数/字节、对象数增量、manifest 大小 | 客户端计数器 |
+| 合并 | 合并读入/写出字节比（写放大）、fan-in、每 shard 对象数分布 | consolidation 现有统计 + 计数器 |
+| 删除 | tombstone 比例、触发重写的次数 | 现有 GC/consolidation 统计 |
+
+## 3. 分阶段工作项（按收益/风险排序）
+
+### P0（低风险，先做）
+1. **对象打包（pack + offset 目录）**：同 shard 的 cluster 码/段合并进少量较大对象（目标 64–256 MB），配 KB 级 offset 目录；查询按 range GET 只读命中 cluster 的字节。
+2. **码/数据分层**：ANN 阶段只读量化码对象；top-k 确定后再读全精度 payload/其他列。
+3. **manifest 小对象 + 条件写**：commit 对象保持小体积；用 S3 条件写（If-Match/If-None-Match）做 CAS，避免读-改-写整个 manifest。
+4. **range 合并与预取**：相邻小区间合并为一次 GET；对 nprobe 之外的候选 cluster 做有界预取。
+
+### P1（中等收益，需 A/B）
+5. **自适应 nprobe**：按查询–centroid 距离分布动态决定探测范围（Nova 的 20% 规则），边界模糊多读、中心明确早停。
+6. **anytime 过滤查询**：过滤选择性强时逐轮扩大候选，替代固定 σ×k。
+7. **覆盖索引/窄列对象**：高频过滤列物化进索引/窄列对象，避免为过滤再读行存。
+8. **删除比例阈值触发重写**：tombstone < 20–30% 只追加位图，超过阈值才合并重写。
+
+### P2（架构级，收益大但要谨慎）
+9. **tiered 合并策略**：按对象大小分层（如 32MB→256MB→1GB），限制 fan-in（≤8–10），把同一字节重写次数压到 log 级。
+10. **合并预算与限速**：字节预算 + 速率上限，避免维护窗口打满 S3 带宽。
+11. **多租户/多 shard 公平缓存**：按配额淘汰，避免热 cluster 被挤出造成他人读放大。
+
+## 4. 测量方案
+
+- **环境**：本地 MinIO（`127.0.0.1:9000`，仓库里已有端到端示例）+ 本地 PostgreSQL 元数据库；同一 binary、同一数据规模。
+- **对照**：改前/改后（或 pack on/off）在同机同负载下交错跑 ≥3 次，取中位数与区间。
+- **预注册门槛（每项改动独立）**：
+  - 读放大：每查询 GET 次数下降 ≥30% 或传输字节下降 ≥30%（二选一为主指标，另一项不得恶化）；
+  - 写放大：每逻辑写入 PUT 字节不增加；合并写放大（in/out 比）不恶化；
+  - 查询 P50/P95 不恶化（目标：P95 改善）；
+  - ANN 0.975 / MOR 1.0 / index-only 路径不变；段数不变；权威门禁全绿；
+  - 未达门槛即回滚并记录负结果。
+
+## 5. 边界与风险
+
+- **不改**湖仓语义；不通过放宽校验/覆盖判定换性能；`remaining` 契约、proof/lease/CAS 保持原样。
+- S3 无 mmap、无 in-place 更新，因此 Nova 的本地文件实现（mmap、POSIX 锁、fsync）**不可照搬**；只借鉴其数据组织与调度原则。
+- 主要风险：对象打包改变读路径的兼容性（需保留旧布局读取）；缓存一致性（不可变对象 ID + 版本号）；range 读取的 S3 计费（请求数 vs 字节）。
+- 提交规范：`git commit -s` + `Co-authored-by: DeepSeek V4.1 Flash <noreply@deepseek.com>`；不 push（除非用户授权）。
