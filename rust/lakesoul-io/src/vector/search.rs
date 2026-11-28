@@ -1447,7 +1447,13 @@ async fn uncovered_file_candidates(
             let stored = &extracted.vectors[index * dim..(index + 1) * dim];
             let score = match metric {
                 Metric::L2 => l2_distance_sqr(query, stored),
-                Metric::InnerProduct => dot(query, stored),
+                // The IP resolver reports `dot - 1` as its raw score (larger
+                // is closer).  Convert the exact inner product into that same
+                // convention, otherwise exact rows outrank every indexed row
+                // once the two hit lists are merged.
+                Metric::InnerProduct => {
+                    lakesoul_vector::rabitq::ip_index_score(dot(query, stored))
+                }
             };
             hits.push(VectorHit {
                 key: key.clone(),
