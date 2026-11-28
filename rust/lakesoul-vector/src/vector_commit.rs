@@ -223,16 +223,17 @@ async fn commit_vector_build_inner(
             for segment in &mut segments {
                 segment.birth_version = revision;
             }
-            // Record coverage once per commit instead of repeating the input
-            // file list inside every new segment. When the inherited coverage is
-            // unknown the per-segment lists are kept so the legacy union still
-            // resolves to a conservative result.
+            // Record coverage once per commit as well as on every new segment.
+            //
+            // The commit-level list is what the batch and DataFusion paths read
+            // from the catalog view.  The per-segment lists are what the
+            // `lakesoul-io` reader unions to decide whether a data file is
+            // covered by the index; clearing them (the previous optimisation)
+            // made every delta commit's files look uncovered there, so every
+            // search re-scored those files exactly and merged the result with
+            // the index hits.  A delta segment carries only the files of its own
+            // commit, so keeping the list costs a few paths per segment.
             let covered_files = inherited_coverage(current, &segments, revision);
-            if covered_files.is_some() {
-                for segment in &mut segments {
-                    segment.data_files.clear();
-                }
-            }
             let phase = std::time::Instant::now();
             let (head, records) = if upserted_keys.is_empty() {
                 (current.mutation_head.clone(), current.mutation_records)
