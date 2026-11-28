@@ -3,6 +3,31 @@
 > 分支：`feature/object-store-vector-io`，从 `refine_upsert`（tip `86f4b3e3`，基于 `origin/main`）切出。
 > 参考：`Nova`（PVLDB 19:4453）与 `RESEARCH-COMPACTION-SURVEY.md` 的分析（见 `.git/vector-maintenance/round72-auto-vector-gc/`）。
 
+## 0. 硬性约束（不可变清单，最高优先级）
+
+本分支**只优化向量索引派生对象在对象存储上的布局与读取路径**，**绝不允许改变 LakeSoul 湖仓一体的原生特性**。以下内容视为不可变：
+
+### 0.1 禁止修改
+1. **DATA 文件格式与写入语义**：表数据文件（Parquet/Vortex 数据文件）的格式、编码、文件命名与提交含义不变；
+2. **事务与快照语义**：commit/事务边界、可见性、MVCC、快照隔离、time travel、rollback 不变；
+3. **MOR/CDC/schema evolution**：merge-on-read、delete/update 语义、CDC、加列/改列、分区演进不变；
+4. **元数据与 catalog 契约**：`lakesoul-metadata` 的表结构/DAO 语义、`index_commit` 与 `index_shard` 的语义、lease/CAS/proof 校验、维护队列协议、`remaining` 契约不变；
+5. **索引对外语义**：向量索引的召回/覆盖/去重/可见性判定、ANN 结果语义不变（ANN 0.975 / MOR 1.0 必须保持）；
+6. **校验与正确性**：不得跳过、放宽或删除任何校验/断言/一致性检查来换取性能；不得修改契约测试来"适配"实现；
+7. **表数据与索引的对外接口**：SQL/Python/pgwire API 语义、表属性含义、drop/rebuild 语义不变。
+
+### 0.2 允许修改（仅限对象存储相关）
+1. 向量索引**派生对象**的物理布局与打包方式（pack/offset 目录/码与 payload 分层）——属于索引内部表示，但必须保证旧布局可读或提供明确的重建路径；
+2. 向量索引对象在**对象存储读路径**上的读取方式（range GET、合并读取、预取、缓存策略）；
+3. 对象存储请求侧的**观测与预算**（GET/PUT 计数、限速、重试策略——不改变正确性语义）；
+4. 合并调度在**对象存储场景**下的预算与限速参数（不改变 `remaining` 契约与发布原子性）。
+
+### 0.3 强制验证（每次改动都要过）
+- 权威门禁：`metadata --lib`、`vector_gc`（单线程）、`datafusion_contracts`、`vector_maintenance`、`vector_worker`、`lakesoul-vector --lib`、`fmt` + `diff-check` 全绿；
+- 质量断言：ANN 0.975 / MOR 1.0 / 查询走 index-only；写 P50/P95 不恶化；段数不增加；
+- 兼容性：旧布局索引对象仍可读；新布局发布后旧版本读者行为不破坏（或明确只能通过 rebuild 迁移）；
+- 任何一项不满足 → **立即回滚**，保留负结果与证据。
+
 ## 1. 目标
 
 在不改变 LakeSoul 湖仓语义（DATA 格式、事务/快照、MOR/CDC、schema evolution/time travel、并发写与索引对外语义）的前提下，
