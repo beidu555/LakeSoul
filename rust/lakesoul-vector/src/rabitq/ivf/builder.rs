@@ -979,3 +979,7 @@ mod upload_scheduler_tests {
         assert_eq!(error.to_string(), "I/O error: cluster 0 failed");
     }
 }
+
+#[cfg(test)]
+#[path = "incremental_metric_tests.rs"]
+mod incremental_metric_tests;

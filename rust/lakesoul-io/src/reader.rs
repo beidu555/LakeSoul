@@ -673,7 +673,7 @@ impl LakeSoulReader {
         for request in requests {
             match request.kind {
                 IndexKind::Vector => {
-                    let hits = with_checked_vector_pins(
+                    let result = with_checked_vector_pins(
                         vector_pins,
                         crate::vector::search::search_request(
                             self.io_session.io_config(),
@@ -684,7 +684,7 @@ impl LakeSoulReader {
                         ),
                     )
                     .await?;
-                    let Some(hits) = hits else {
+                    let Some((hits, index_metric)) = result else {
                         tracing::warn!(
                             "vector index on '{}' cannot be used for this table; \
                              scanning without index narrowing",
@@ -733,21 +733,15 @@ impl LakeSoulReader {
                         None => keys,
                         Some(previous) => intersect_keys(previous, keys),
                     });
-                    let metric = request.metric.clone().unwrap_or_else(|| {
-                        io_config
-                            .option(&crate::index::options::option_key(
-                                IndexKind::Vector,
-                                "metric",
-                            ))
-                            .unwrap_or_else(|| "L2".to_string())
-                    });
-                    let is_l2 =
-                        !matches!(metric.to_uppercase().as_str(), "IP" | "INNERPRODUCT");
                     // Convert every per-request score into a caller-facing
                     // distance ("smaller is better"), so the weighted fusion
                     // below and the index-only ordering work for both metrics:
                     // L2 reports a squared distance (take its sqrt) and IP
-                    // reports a dot product (negate it).
+                    // reports the dot product (negate it), as vector_batch
+                    // consumers expect the raw index score.  The metric comes
+                    // from the resolved index header, never from an option
+                    // guess (an `IP` table may not carry the option at all).
+                    let is_l2 = matches!(index_metric, lakesoul_vector::Metric::L2);
                     vector_scores.push((
                         request.weight,
                         ordered

@@ -1391,9 +1391,9 @@ async fn files_with_column(
 
 /// Exact candidates from the files an index commit does not cover.
 ///
-/// The rows are scored with the index's own conventions (squared L2, or the
-/// negated inner product: lower is closer), so the caller can merge them with
-/// the index's hits and re-rank the union.
+/// The rows are scored with the index's own score convention (squared L2
+/// distance for `L2`, the dot product for `IP`: larger is better), so the
+/// caller can merge them with the index's hits and convert the union once.
 #[allow(clippy::too_many_arguments)]
 async fn uncovered_file_candidates(
     files: &[String],
@@ -1447,7 +1447,7 @@ async fn uncovered_file_candidates(
             let stored = &extracted.vectors[index * dim..(index + 1) * dim];
             let score = match metric {
                 Metric::L2 => l2_distance_sqr(query, stored),
-                Metric::InnerProduct => -dot(query, stored),
+                Metric::InnerProduct => dot(query, stored),
             };
             hits.push(VectorHit {
                 key: key.clone(),
@@ -1459,20 +1459,30 @@ async fn uncovered_file_candidates(
             });
         }
     }
-    // The same per-bucket budget the index search uses.
-    hits.sort_by(|left, right| left.score.total_cmp(&right.score));
+    // The same per-bucket budget the index search uses.  Keep the best
+    // entries: the smaller squared distance for L2, the larger dot for IP.
+    match metric {
+        Metric::L2 => hits.sort_by(|left, right| left.score.total_cmp(&right.score)),
+        Metric::InnerProduct => {
+            hits.sort_by(|left, right| right.score.total_cmp(&left.score))
+        }
+    }
     hits.truncate(top_k);
     Ok(Some(hits))
 }
 
 /// Run the vector search selected by a parsed [`SearchRequest`].
+///
+/// Returns the hits together with the metric of the resolved index header:
+/// the header is authoritative, while the request's `metric` option is only a
+/// display/behaviour selector and may be missing for tables built with `IP`.
 pub async fn search_request(
     config: &LakeSoulIOConfig,
     store: &Arc<dyn ObjectStore>,
     request: &SearchRequest,
     table_prefix: &str,
     expected_key_kind: u64,
-) -> IoResult<Option<Vec<VectorHit>>> {
+) -> IoResult<Option<(Vec<VectorHit>, Metric)>> {
     let nprobe: usize = config
         .option(&option_key(request.kind, "nprobe"))
         .and_then(|s| s.parse().ok())
@@ -1481,7 +1491,7 @@ pub async fn search_request(
         .option(&option_key(request.kind, "parallelism"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    let metric = match config
+    let requested_metric = match config
         .option(&option_key(request.kind, "metric"))
         .map(|s| s.to_uppercase())
         .unwrap_or_else(|| "L2".to_string())
@@ -1491,49 +1501,35 @@ pub async fn search_request(
         _ => Metric::L2,
     };
     let query = parse_query_vector(&request.query, None)?;
-    if let Some(identity) = configured_shard_identity(config)? {
-        let Some(resolved) = matching_shard(
-            config.files_slice(),
-            &request.column,
-            table_prefix,
-            config.resolved_index_shards_slice(),
-            Some(&identity),
-        )?
-        else {
-            return Ok(None);
-        };
-        return search_matching_shard(
-            store,
-            resolved,
-            config.files_slice(),
-            &request.column,
-            &query,
-            request.top_k,
-            nprobe,
-            parallelism,
-            expected_key_kind,
-            config.primary_keys_slice(),
-            config.object_store_options(),
-        )
-        .await;
-    }
-    search_matching_shards(
-        store,
+    let identity = configured_shard_identity(config)?;
+    let Some(resolved) = matching_shard(
         config.files_slice(),
         &request.column,
         table_prefix,
-        config.range_partitions_slice(),
+        config.resolved_index_shards_slice(),
+        identity.as_ref(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let metric = IndexHeader::deserialize(&resolved.header)
+        .map(|header| header.metric)
+        .unwrap_or(requested_metric);
+    let hits = search_matching_shard(
+        store,
+        resolved,
+        config.files_slice(),
+        &request.column,
         &query,
         request.top_k,
         nprobe,
         parallelism,
-        metric,
-        config.resolved_index_shards_slice(),
         expected_key_kind,
         config.primary_keys_slice(),
         config.object_store_options(),
     )
-    .await
+    .await?;
+    Ok(hits.map(|hits| (hits, metric)))
 }
 
 fn search_loaded_index(
