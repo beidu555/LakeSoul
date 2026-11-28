@@ -25,7 +25,7 @@
 use std::fmt::{Debug, Formatter};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -337,6 +337,42 @@ fn account_get(path: &Path) {
     }
 }
 
+/// Env gate for recording the object paths a measured window read.
+///
+/// Off by default: the ring buffer below is process-global mutable state and
+/// only probes may ask for it. Enabled with `LAKESOUL_VECTOR_IO_PATHS`.
+static VECTOR_IO_PATHS: OnceLock<bool> = OnceLock::new();
+/// Bounded record of recently read paths, drained by [`vector_io_take_paths`].
+static READ_PATHS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+/// Hard cap so a long measurement cannot grow the record without bound.
+const READ_PATHS_CAP: usize = 1024;
+
+/// Returns whether read-path recording is enabled in this process.
+pub fn vector_io_paths_enabled() -> bool {
+    *VECTOR_IO_PATHS
+        .get_or_init(|| std::env::var_os("LAKESOUL_VECTOR_IO_PATHS").is_some())
+}
+
+/// Records one read path if recording is enabled and the buffer is not full.
+fn record_read_path(path: &Path, bytes: u64) {
+    if !vector_io_paths_enabled() {
+        return;
+    }
+    if let Ok(mut paths) = READ_PATHS.lock() {
+        if paths.len() < READ_PATHS_CAP {
+            paths.push((path.as_ref().to_string(), bytes));
+        }
+    }
+}
+
+/// Drains the recorded read paths, returning `(path, bytes)` pairs.
+pub fn vector_io_take_paths() -> Vec<(String, u64)> {
+    READ_PATHS
+        .lock()
+        .map(|mut paths| std::mem::take(&mut *paths))
+        .unwrap_or_default()
+}
+
 fn account_head() {
     if vector_io_accounting_enabled() {
         VIO_HEADS.fetch_add(1, Ordering::Relaxed);
@@ -594,6 +630,7 @@ impl ObjectStore for MonitoredObjectStore {
                 account_head();
             } else {
                 account_get(location);
+                record_read_path(location, result.range.end - result.range.start);
             }
             let file_payload = matches!(&result.payload, GetResultPayload::File(..));
             if !head {
@@ -646,6 +683,7 @@ impl ObjectStore for MonitoredObjectStore {
         if let Ok(chunks) = &result {
             account_ranges(location);
             let bytes: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+            record_read_path(location, bytes);
             record_counted_span_bytes(&span, self.kind, "get_ranges", bytes);
             account_get_bytes(location, bytes);
         }
