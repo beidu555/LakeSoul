@@ -344,6 +344,9 @@ fn account_get(path: &Path) {
 static VECTOR_IO_PATHS: OnceLock<bool> = OnceLock::new();
 /// Bounded record of recently read paths, drained by [`vector_io_take_paths`].
 static READ_PATHS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+/// Only record paths while a probe has an open window, so background reads
+/// (cache warmers, async flushes) cannot be attributed to a measured call.
+static READ_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
 /// Hard cap so a long measurement cannot grow the record without bound.
 const READ_PATHS_CAP: usize = 1024;
 
@@ -355,7 +358,7 @@ pub fn vector_io_paths_enabled() -> bool {
 
 /// Records one read path if recording is enabled and the buffer is not full.
 fn record_read_path(path: &Path, bytes: u64) {
-    if !vector_io_paths_enabled() {
+    if !vector_io_paths_enabled() || !READ_WINDOW_OPEN.load(Ordering::Relaxed) {
         return;
     }
     if let Ok(mut paths) = READ_PATHS.lock() {
@@ -363,6 +366,23 @@ fn record_read_path(path: &Path, bytes: u64) {
             paths.push((path.as_ref().to_string(), bytes));
         }
     }
+}
+
+/// Opens a read-path recording window, clearing anything recorded before it.
+pub fn vector_io_paths_begin() {
+    if !vector_io_paths_enabled() {
+        return;
+    }
+    if let Ok(mut paths) = READ_PATHS.lock() {
+        paths.clear();
+    }
+    READ_WINDOW_OPEN.store(true, Ordering::Relaxed);
+}
+
+/// Closes the window and returns the paths recorded inside it.
+pub fn vector_io_paths_end() -> Vec<(String, u64)> {
+    READ_WINDOW_OPEN.store(false, Ordering::Relaxed);
+    vector_io_take_paths()
 }
 
 /// Drains the recorded read paths, returning `(path, bytes)` pairs.
