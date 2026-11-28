@@ -93,6 +93,12 @@
 - 绝对延迟在此次测量时受外部负载影响（loadavg ≈16，root 用户的 rustc 构建），**必须在 load<1 时重测**才能作为延迟基线；
 - 结论不变：**每查询 16 次 GET ≈ nprobe**，是 P0-1 打包要消除的核心读放大；字节 220,768 B 是 P0-2 码/数据分层要压缩的对象。
 
+**对象类别分桶（2026-11-28，MinIO，cache off）**：计数已按 `*.seg`（cluster segment 对象）与其它对象分桶。实测冷查询 **16 GET 全部是 `*.seg` 对象，220,768 B 也全部来自 `*.seg`**（`other_gets=0`、`other_bytes=0`），即读放大就是"每探测一个 cluster 读一个 segment 对象"。
+
+**对 P0-2 的结论（重要）**：索引里存的就是量化码（`ClusterData`：centroid + RaBitQ codes + mask），**全精度 payload 不在索引对象里**——exact rerank 才去读 DATA 文件（exact 路径 502 KB/查询属于 DATA 读路径，不是索引读放大）。因此原 P0-2"码/数据分层"对 ANN 路径**不适用，予以撤销**；ANN 路径的读放大由 **segment 对象数量**（= 探测 cluster 数）决定，归入 P0-1/P1 处理。
+
+**可行性约束（重要）**：`index_shard` 的 segment 文件名语义、`.seg` 对象命名、对象 GC 注册都属于不可改的元数据契约，因此"把多个 cluster 合并成一个 pack 对象"若要改文件名/偏移语义，会触碰 `index_shard` 语义与 GC 追踪，**需要单独评审**；在拿到豁免前，优先做**不改 metadata 语义**的读路径优化（P1 自适应 nprobe、cluster 缓存/预取、请求预算），并把 S3 上"16 请求/查询"作为 budget 指标跟踪。
+
 **关键发现与测量协议**：
 
 1. 冷查询的读放大是 **每个探测 cluster 一次 GET**（16 ≈ nprobe），与"一 cluster 一对象"的布局假设吻合——这正是 P0-1 对象打包要消除的；

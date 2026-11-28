@@ -142,6 +142,10 @@ static VIO_RANGES: AtomicU64 = AtomicU64::new(0);
 static VIO_LISTS: AtomicU64 = AtomicU64::new(0);
 static VIO_PUTS: AtomicU64 = AtomicU64::new(0);
 static VIO_DELETES: AtomicU64 = AtomicU64::new(0);
+static VIO_SEGMENT_GETS: AtomicU64 = AtomicU64::new(0);
+static VIO_OTHER_GETS: AtomicU64 = AtomicU64::new(0);
+static VIO_SEGMENT_BYTES: AtomicU64 = AtomicU64::new(0);
+static VIO_OTHER_BYTES: AtomicU64 = AtomicU64::new(0);
 static VIO_GET_BYTES: AtomicU64 = AtomicU64::new(0);
 static VIO_PUT_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -165,6 +169,15 @@ pub struct VectorIoSnapshot {
     pub puts: u64,
     /// Individual object deletions.
     pub deletes: u64,
+    /// `get`/`get_ranges` requests that address a cluster segment object
+    /// (`*.seg`), i.e. the immutable per-cluster index payload.
+    pub segment_gets: u64,
+    /// `get`/`get_ranges` requests that address any other object.
+    pub other_gets: u64,
+    /// Bytes returned by `get` and `get_ranges` from cluster segment objects.
+    pub segment_bytes: u64,
+    /// Bytes returned by `get` and `get_ranges` from any other object.
+    pub other_bytes: u64,
     /// Bytes returned by `get` and `get_ranges` payloads.
     pub get_bytes: u64,
     /// Bytes uploaded by `put` and its multipart parts.
@@ -179,6 +192,10 @@ impl VectorIoSnapshot {
             heads: after.heads.saturating_sub(before.heads),
             ranges: after.ranges.saturating_sub(before.ranges),
             lists: after.lists.saturating_sub(before.lists),
+            segment_gets: after.segment_gets.saturating_sub(before.segment_gets),
+            other_gets: after.other_gets.saturating_sub(before.other_gets),
+            segment_bytes: after.segment_bytes.saturating_sub(before.segment_bytes),
+            other_bytes: after.other_bytes.saturating_sub(before.other_bytes),
             puts: after.puts.saturating_sub(before.puts),
             deletes: after.deletes.saturating_sub(before.deletes),
             get_bytes: after.get_bytes.saturating_sub(before.get_bytes),
@@ -201,7 +218,9 @@ impl VectorIoSnapshot {
         format!(
             concat!(
                 "{{\"gets\":{},\"heads\":{},\"ranges\":{},\"lists\":{},",
-                "\"puts\":{},\"deletes\":{},\"get_bytes\":{},\"put_bytes\":{}}}"
+                "\"puts\":{},\"deletes\":{},\"get_bytes\":{},\"put_bytes\":{},",
+                "\"segment_gets\":{},\"other_gets\":{},",
+                "\"segment_bytes\":{},\"other_bytes\":{}}}"
             ),
             self.gets,
             self.heads,
@@ -211,6 +230,10 @@ impl VectorIoSnapshot {
             self.deletes,
             self.get_bytes,
             self.put_bytes,
+            self.segment_gets,
+            self.other_gets,
+            self.segment_bytes,
+            self.other_bytes,
         )
     }
 }
@@ -230,6 +253,10 @@ pub fn vector_io_snapshot() -> VectorIoSnapshot {
         lists: VIO_LISTS.load(Ordering::Relaxed),
         puts: VIO_PUTS.load(Ordering::Relaxed),
         deletes: VIO_DELETES.load(Ordering::Relaxed),
+        segment_gets: VIO_SEGMENT_GETS.load(Ordering::Relaxed),
+        other_gets: VIO_OTHER_GETS.load(Ordering::Relaxed),
+        segment_bytes: VIO_SEGMENT_BYTES.load(Ordering::Relaxed),
+        other_bytes: VIO_OTHER_BYTES.load(Ordering::Relaxed),
         get_bytes: VIO_GET_BYTES.load(Ordering::Relaxed),
         put_bytes: VIO_PUT_BYTES.load(Ordering::Relaxed),
     }
@@ -243,13 +270,31 @@ pub fn vector_io_reset() {
     VIO_LISTS.store(0, Ordering::Relaxed);
     VIO_PUTS.store(0, Ordering::Relaxed);
     VIO_DELETES.store(0, Ordering::Relaxed);
+    VIO_SEGMENT_GETS.store(0, Ordering::Relaxed);
+    VIO_OTHER_GETS.store(0, Ordering::Relaxed);
+    VIO_SEGMENT_BYTES.store(0, Ordering::Relaxed);
+    VIO_OTHER_BYTES.store(0, Ordering::Relaxed);
     VIO_GET_BYTES.store(0, Ordering::Relaxed);
     VIO_PUT_BYTES.store(0, Ordering::Relaxed);
 }
 
-fn account_get() {
+/// Whether a path names an immutable cluster segment payload (`*.seg`).
+fn is_segment_path(path: &Path) -> bool {
+    path.as_ref().ends_with(".seg")
+}
+
+fn account_read_path(path: &Path) {
+    if is_segment_path(path) {
+        VIO_SEGMENT_GETS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        VIO_OTHER_GETS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn account_get(path: &Path) {
     if vector_io_accounting_enabled() {
         VIO_GETS.fetch_add(1, Ordering::Relaxed);
+        account_read_path(path);
     }
 }
 
@@ -259,9 +304,10 @@ fn account_head() {
     }
 }
 
-fn account_ranges() {
+fn account_ranges(path: &Path) {
     if vector_io_accounting_enabled() {
         VIO_RANGES.fetch_add(1, Ordering::Relaxed);
+        account_read_path(path);
     }
 }
 
@@ -284,9 +330,25 @@ fn account_delete() {
     }
 }
 
-fn account_get_bytes(bytes: u64) {
+fn account_get_bytes(path: &Path, bytes: u64) {
     if vector_io_accounting_enabled() {
         VIO_GET_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        if is_segment_path(path) {
+            VIO_SEGMENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            VIO_OTHER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+fn account_get_bytes_kind(is_segment: bool, bytes: u64) {
+    if vector_io_accounting_enabled() {
+        VIO_GET_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        if is_segment {
+            VIO_SEGMENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            VIO_OTHER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -480,7 +542,7 @@ impl ObjectStore for MonitoredObjectStore {
             if head {
                 account_head();
             } else {
-                account_get();
+                account_get(location);
             }
             let file_payload = matches!(&result.payload, GetResultPayload::File(..));
             if !head {
@@ -495,7 +557,7 @@ impl ObjectStore for MonitoredObjectStore {
                     // that handle and the store's own read path away: account
                     // the range up front.
                     record_counted_span_bytes(&span, self.kind, "get", bytes);
-                    account_get_bytes(bytes);
+                    account_get_bytes(location, bytes);
                 } else {
                     // The wrapper counts the bytes that actually arrive as the
                     // caller consumes them, so the span only reports what the
@@ -504,7 +566,11 @@ impl ObjectStore for MonitoredObjectStore {
                 }
             }
             if !file_payload {
-                result.payload = instrument_payload(result.payload, self.kind);
+                result.payload = instrument_payload(
+                    result.payload,
+                    self.kind,
+                    is_segment_path(location),
+                );
             }
             result
         })
@@ -530,10 +596,10 @@ impl ObjectStore for MonitoredObjectStore {
         record_request(self.kind, "get_ranges", started, &result);
         record_span_request(&span, &result);
         if let Ok(chunks) = &result {
-            account_ranges();
+            account_ranges(location);
             let bytes: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
             record_counted_span_bytes(&span, self.kind, "get_ranges", bytes);
-            account_get_bytes(bytes);
+            account_get_bytes(location, bytes);
         }
         result
     }
@@ -831,6 +897,7 @@ impl ObjectStore for SchemaInferenceStore {
 fn instrument_payload(
     payload: GetResultPayload,
     store: &'static str,
+    is_segment: bool,
 ) -> GetResultPayload {
     match payload {
         GetResultPayload::Stream(stream) => {
@@ -838,7 +905,7 @@ fn instrument_payload(
                 .map(move |chunk| {
                     if let Ok(bytes) = &chunk {
                         record_bytes(store, "get", bytes.len() as u64);
-                        account_get_bytes(bytes.len() as u64);
+                        account_get_bytes_kind(is_segment, bytes.len() as u64);
                     }
                     chunk
                 })
@@ -1462,6 +1529,10 @@ mod vector_io_accounting_tests {
             lists: 1,
             puts: 4,
             deletes: 0,
+            segment_gets: 1,
+            other_gets: 1,
+            segment_bytes: 900,
+            other_bytes: 100,
             get_bytes: 1_000,
             put_bytes: 2_000,
         };
@@ -1472,6 +1543,10 @@ mod vector_io_accounting_tests {
             lists: 2,
             puts: 6,
             deletes: 7,
+            segment_gets: 4,
+            other_gets: 1,
+            segment_bytes: 4_400,
+            other_bytes: 100,
             get_bytes: 4_500,
             put_bytes: 5_000,
         };
@@ -1482,6 +1557,10 @@ mod vector_io_accounting_tests {
         assert_eq!(delta.lists, 1);
         assert_eq!(delta.puts, 2);
         assert_eq!(delta.deletes, 7);
+        assert_eq!(delta.segment_gets, 3);
+        assert_eq!(delta.other_gets, 0);
+        assert_eq!(delta.segment_bytes, 3_500);
+        assert_eq!(delta.other_bytes, 0);
         assert_eq!(delta.get_bytes, 3_500);
         assert_eq!(delta.put_bytes, 3_000);
         assert_eq!(delta.read_requests(), 15);
@@ -1507,6 +1586,10 @@ mod vector_io_accounting_tests {
             lists: 4,
             puts: 5,
             deletes: 6,
+            segment_gets: 9,
+            other_gets: 10,
+            segment_bytes: 11,
+            other_bytes: 12,
             get_bytes: 7,
             put_bytes: 8,
         };
@@ -1519,6 +1602,10 @@ mod vector_io_accounting_tests {
             "\"puts\":5",
             "\"deletes\":6",
             "\"get_bytes\":7",
+            "\"segment_gets\":9",
+            "\"other_gets\":10",
+            "\"segment_bytes\":11",
+            "\"other_bytes\":12",
             "\"put_bytes\":8",
         ] {
             assert!(rendered.contains(key), "missing {key} in {rendered}");
