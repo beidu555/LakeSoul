@@ -214,6 +214,25 @@
 4. lazy 稳态的 tail 读受 `LAKESOUL_VECTOR_TAIL_MAX_FILES(8) / TAIL_MAX_BYTES(16 MiB) / TAIL_MAX_ROWS(4096) / TAIL_MAX_DECODED_BYTES` 约束，S3 上可按请求预算调小；
 5. 不能简单改默认：两种模式的优劣取决于会话生命周期，属于部署选择而非全局最优，保持默认不变，写入部署指南。
 
+### 3.12 修正：lazy 稳态读是 **cluster cache 预热**，不是 tail 扫描（per-query 路径证据）
+
+给 bench 的每个查询加路径窗口（`io_paths`），n=20000/nlist=64/nprobe=8、lazy、cache on：
+
+| 查询 | 窗口内路径数 | 说明 |
+|---|---|---|
+| 首查询 | 72（64 个 cluster，其中 1 个读 2 次） | 一次性建立 lazy 选择器/预热 |
+| 稳态 q0 | **0** | 首个查询命中的 cluster 已缓存 |
+| 稳态 q1 | 7（7 个不同 cluster） | 新探测、尚未缓存的 cluster |
+| 稳态 q2 | 6（6 个不同 cluster） | 同上 |
+| 稳态 q3 | 3（3 个不同 cluster） | 同上，逐步收敛 |
+
+**修正结论**：
+1. lazy 的稳态读并非 tail 扫描；把 `LAKESOUL_VECTOR_TAIL_MAX_*` 调到最小（1 文件/1 行/1 KB）**读数完全不变**，也排除了 tail；
+2. 每次查询只读**本次新探测且尚未缓存的 cluster**，每个 cluster 恰好读 1 次；已缓存 cluster 不再读（q0=0 即证明），因此 8 查询平均 3.88 是**预热过程的平均摊薄**，最终收敛到 **0**；
+3. 之前"cluster cache 512 MiB 无变化"也解释清楚了：预热序列取决于探测集合的新鲜度，与 cache 容量无关（容量只影响能缓存多少，本用例完全装得下）；
+4. 因此两种模式在**稳态都不产生对象存储读放大**：eager 一次性装整个 shard（首查询 2.1 MB），lazy 按探测逐步装（首查询 287 KB），最终都收敛到 0；选择依据是**会话寿命与首查询延迟预算**，不是稳态 QPS；
+5. 剩余真正的放大项回到写路径：新文件被读 6 次/3.8×（§3.10）、17 PUT/upsert、16 centroid GET（4.4 KB）。
+
 ## 4. 测量方案
 
 - **环境**：本地 MinIO（`127.0.0.1:9000`，仓库里已有端到端示例）+ 本地 PostgreSQL 元数据库；同一 binary、同一数据规模。

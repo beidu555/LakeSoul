@@ -1237,8 +1237,17 @@ async fn measure_sql(
         } else {
             None
         };
+        vector_io_paths_begin();
         let (result, elapsed, counters, diagnostics) =
             timed_sql(ctx, &statements[qi]).await;
+        let query_paths: Vec<_> = if vector_io_paths_enabled() {
+            vector_io_paths_end()
+                .into_iter()
+                .map(|(path, bytes)| json!({"path": path, "bytes": bytes}))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let io =
             io_before.map(|before| VectorIoSnapshot::delta(vector_io_snapshot(), before));
         if let Some(io) = &io {
@@ -1264,7 +1273,8 @@ async fn measure_sql(
                 "put_bytes": io.put_bytes, "segment_gets": io.segment_gets,
                 "other_gets": io.other_gets, "segment_bytes": io.segment_bytes,
                 "other_bytes": io.other_bytes, "data_gets": io.data_gets,
-                "data_bytes": io.data_bytes}))}));
+                "data_bytes": io.data_bytes})),
+            "io_paths": if query_paths.is_empty() { Value::Null } else { json!(query_paths) }}));
         match result {
             Ok(batches) => {
                 timings.push(elapsed);
