@@ -9,38 +9,38 @@
   "dim": 96,
   "metric": "IP",
   "filesystem": "local",
-  "create_table_ms": 1.3,
+  "create_table_ms": 1.2,
   "load": {
     "chunks": 25,
-    "total_ms": 10198.0,
-    "p50_ms": 399.1,
-    "p95_ms": 607.4,
-    "rows_per_s": 4902.9
+    "total_ms": 8058.1,
+    "p50_ms": 334.2,
+    "p95_ms": 436.9,
+    "rows_per_s": 6204.9
   },
   "search_after_load": {
     "queries": 200,
-    "p50_ms": 102.66,
-    "p95_ms": 111.14,
-    "qps": 9.6,
-    "recall_at_10": 0.861
+    "p50_ms": 65.07,
+    "p95_ms": 69.58,
+    "qps": 15.2,
+    "recall_at_10": 0.949
   },
   "upsert": {
     "rounds": 5,
     "batch": 2000,
-    "p50_ms": 725.5,
-    "p95_ms": 759.8,
-    "total_ms": 3649.4,
-    "rows_per_s": 2740.1
+    "p50_ms": 441.1,
+    "p95_ms": 505.6,
+    "total_ms": 2271.9,
+    "rows_per_s": 4401.6
   },
   "search_after_upserts": {
     "queries": 200,
-    "p50_ms": 131.83,
-    "p95_ms": 141.47,
-    "qps": 7.49,
-    "recall_at_10": 0.859
+    "p50_ms": 84.81,
+    "p95_ms": 91.77,
+    "qps": 11.65,
+    "recall_at_10": 0.934
   },
   "rebuild": {
-    "elapsed_ms": 796.7,
+    "elapsed_ms": 781.7,
     "summary": {
       "status": "ok",
       "table_name": "ann_bench_deep_large_ip",
@@ -58,7 +58,7 @@
               "status": "ok",
               "shards_total": 4,
               "shards_succeeded": 4,
-              "table_path": "/tmp/lakesoul-ann-bench/deep-large-IP-1795889882",
+              "table_path": "/tmp/lakesoul-ann-bench/deep-large-IP-1795891160",
               "partition_desc": "-5",
               "vector_column": "vec"
             }
@@ -70,9 +70,9 @@
   },
   "search_after_rebuild": {
     "queries": 200,
-    "p50_ms": 2.94,
-    "p95_ms": 3.12,
-    "qps": 297.98,
+    "p50_ms": 3.08,
+    "p95_ms": 3.17,
+    "qps": 290.11,
     "recall_at_10": 0.938
   },
   "cleaned": true

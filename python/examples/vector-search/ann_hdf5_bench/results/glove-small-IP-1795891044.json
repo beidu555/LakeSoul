@@ -1,56 +1,56 @@
 {
   "dataset": "glove",
-  "group": "large",
-  "nlist": 256,
-  "nprobe": 16,
+  "group": "small",
+  "nlist": 64,
+  "nprobe": 8,
   "base_size": 50000,
   "batch": 2000,
   "rounds": 5,
   "dim": 200,
   "metric": "IP",
   "filesystem": "local",
-  "create_table_ms": 3.5,
+  "create_table_ms": 2.3,
   "load": {
     "chunks": 25,
-    "total_ms": 7621.0,
-    "p50_ms": 305.1,
-    "p95_ms": 378.5,
-    "rows_per_s": 6560.8
+    "total_ms": 5889.9,
+    "p50_ms": 215.8,
+    "p95_ms": 334.7,
+    "rows_per_s": 8489.1
   },
   "search_after_load": {
     "queries": 200,
-    "p50_ms": 50.51,
-    "p95_ms": 55.97,
-    "qps": 19.54,
-    "recall_at_10": 0.259
+    "p50_ms": 23.23,
+    "p95_ms": 24.28,
+    "qps": 41.57,
+    "recall_at_10": 0.8
   },
   "upsert": {
     "rounds": 5,
     "batch": 2000,
-    "p50_ms": 392.4,
-    "p95_ms": 403.5,
-    "total_ms": 1977.6,
-    "rows_per_s": 5056.7
+    "p50_ms": 260.5,
+    "p95_ms": 267.0,
+    "total_ms": 1292.2,
+    "rows_per_s": 7738.6
   },
   "search_after_upserts": {
     "queries": 200,
-    "p50_ms": 61.33,
-    "p95_ms": 66.6,
-    "qps": 16.15,
-    "recall_at_10": 0.258
+    "p50_ms": 29.49,
+    "p95_ms": 31.17,
+    "qps": 33.56,
+    "recall_at_10": 0.796
   },
   "rebuild": {
-    "elapsed_ms": 1016.4,
+    "elapsed_ms": 575.6,
     "summary": {
       "status": "ok",
-      "table_name": "ann_bench_glove_large_ip",
+      "table_name": "ann_bench_glove_small_ip",
       "columns": [
         "vec"
       ],
       "results": [
         {
           "status": "ok",
-          "table_name": "ann_bench_glove_large_ip",
+          "table_name": "ann_bench_glove_small_ip",
           "partitions_total": 1,
           "partitions_processed": 1,
           "details": [
@@ -58,7 +58,7 @@
               "status": "ok",
               "shards_total": 4,
               "shards_succeeded": 4,
-              "table_path": "/tmp/lakesoul-ann-bench/glove-large-IP-1795890120",
+              "table_path": "/tmp/lakesoul-ann-bench/glove-small-IP-1795891044",
               "partition_desc": "-5",
               "vector_column": "vec"
             }
@@ -70,10 +70,10 @@
   },
   "search_after_rebuild": {
     "queries": 200,
-    "p50_ms": 3.29,
-    "p95_ms": 3.38,
-    "qps": 273.33,
-    "recall_at_10": 0.808
+    "p50_ms": 3.31,
+    "p95_ms": 3.39,
+    "qps": 294.16,
+    "recall_at_10": 0.805
   },
   "cleaned": true
 }

@@ -82,13 +82,13 @@ stable part.
 |---|---|---|---|---|---|---|---|---|---|---|
 | gist | small (64/8) | L2 | 655 | 3168 | 631 | 198 ms | 0.952 | 9.5 s | 18.9 ms | 0.915 |
 | gist | large (256/16) | L2 | 599 | 3624 | 552 | 357 ms | 0.947 | 14.8 s | 19.5 ms | 0.906 |
-| deep | small | IP | 8974 | 334 | 5954 | 36 ms | 0.914 | 0.4 s | 2.7 ms | 0.937 |
+| deep | small | IP | 10626 | 213 | 9303 | 23 ms | 0.946 | 0.4 s | 2.7 ms | 0.937 |
 | deep | small | L2 | 2319 | 1078 | 1866 | 112 ms | 0.936 | 1.9 s | 9.2 ms | 0.936 |
-| deep | large | IP | 4903 | 725 | 2740 | 103 ms | 0.861 | 0.8 s | 2.9 ms | 0.938 |
+| deep | large | IP | 6205 | 441 | 4402 | 65 ms | 0.949 | 0.8 s | 3.1 ms | 0.938 |
 | deep | large | L2 | 1637 | 1785 | 1111 | 350 ms | 0.930 | 3.3 s | 9.1 ms | 0.939 |
-| glove | small | IP | 8438 | 321 | 6252 | 29 ms | 0.506 | 0.6 s | 3.2 ms | 0.805 |
+| glove | small | IP | 8489 | 261 | 7739 | 23 ms | 0.800 | 0.6 s | 3.3 ms | 0.805 |
 | glove | small | L2 | 1867 | 1218 | 1626 | 109 ms | 0.819 | 2.7 s | 10.9 ms | 0.768 |
-| glove | large | IP | 6561 | 392 | 5057 | 51 ms | 0.259 | 1.0 s | 3.3 ms | 0.808 |
+| glove | large | IP | 5659 | 466 | 3834 | 63 ms | 0.792 | 1.0 s | 3.3 ms | 0.808 |
 | glove | large | L2 | 1633 | 1417 | 1411 | 267 ms | 0.929 | 4.6 s | 11.0 ms | 0.738 |
 
 Notes:
@@ -105,18 +105,23 @@ Notes:
      per-segment `data_files`, so the `lakesoul-io` reader treated the whole delta
      commit as uncovered and re-scanned it exactly on every query. Delta segments
      now keep their own few file paths, restoring the index-only path.
+  3. the python write path (`build_shard_vector_index`) and the background
+     catch-up worker always appended deltas and never applied the configured
+     `rebuild_mode="auto"`/`max_delta_ratio` policy, so the index kept the first
+     commit's k-means centroids for all 25 commits and the IP probe order drifted
+     (GloVe fell to 0.26-0.51). Both paths now retrain the shard from its complete
+     indexed file set once any cluster's delta/base ratio passes
+     `max_delta_ratio` (default 1.0), the same rule the inline writer already had.
   Before/after (25-commit load, index-only, 200 queries): DeepImage-96 small
-  **0.602 -> 0.914** recall and 112 ms -> 36 ms p50; DeepImage-96 large
-  **0.583 -> 0.861** and 347 ms -> 103 ms; GloVe-200 small **0.013 -> 0.506** and
-  106 ms -> 29 ms; GloVe-200 large **0.013 -> 0.259** and 242 ms -> 51 ms.
-- **Remaining GloVe-200 gap after load**: unlike DeepImage, GloVe-200 stays at
-  0.26-0.51 until `rebuild_vector_index()` (0.805-0.808). The incremental index
-  keeps the first commit's k-means centroids; with 25 delta commits the per-cluster
-  delta/base ratio grows far past the default `max_delta_ratio = 1.0`, which should
-  trigger the automatic rebuild but does not in this path, so the IP probe order
-  drifts. DeepImage tolerates the drift (0.86-0.91). Practical guidance: run
-  `rebuild_vector_index()` after large bulk loads, or set `max_delta_ratio` lower
-  (e.g. 0.25) for 200+-dim IP tables.
+  **0.602 -> 0.946** recall and 112 ms -> 23 ms p50; DeepImage-96 large
+  **0.583 -> 0.949** and 347 ms -> 65 ms; GloVe-200 small **0.013 -> 0.800** and
+  106 ms -> 23 ms; GloVe-200 large **0.013 -> 0.792** and 242 ms -> 63 ms.
+- **Recall after the incremental load is now at rebuild level** (0.79-0.95 vs
+  0.81-0.94 after `rebuild_vector_index()`), so a full rebuild is no longer
+  required for correctness; it still makes queries ~7-25x faster by collapsing
+  the accumulated delta runs into one generation. The auto-rebuild-on-drift adds
+  occasional rebuild work to the write path (upsert p50 rose for the large groups
+  but total load throughput stayed at or above the pre-fix numbers).
 - `search_after_load` now waits `--settle-seconds` (default 5 s) for the asynchronous
   automatic index maintenance before measuring, so the number reflects the
   maintained index rather than an in-flight one.

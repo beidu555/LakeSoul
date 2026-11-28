@@ -133,6 +133,8 @@ fn rotator_type_str(rotator: RotatorType) -> &'static str {
     rotator_type = String::from("FhtKac"),
     seed = 42,
     use_faster_config = true,
+    rebuild_mode = String::from("auto"),
+    max_delta_ratio = 1.0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn build_shard_vector_index(
@@ -147,6 +149,8 @@ fn build_shard_vector_index(
     rotator_type: String,
     seed: u64,
     use_faster_config: bool,
+    rebuild_mode: String,
+    max_delta_ratio: f64,
 ) -> PyResult<String> {
     run_shard_vector_index(
         store_config,
@@ -161,6 +165,8 @@ fn build_shard_vector_index(
         seed,
         use_faster_config,
         false,
+        rebuild_mode,
+        max_delta_ratio,
     )
 }
 
@@ -185,6 +191,8 @@ fn build_shard_vector_index(
     rotator_type = String::from("FhtKac"),
     seed = 42,
     use_faster_config = true,
+    rebuild_mode = String::from("auto"),
+    max_delta_ratio = 1.0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn rebuild_shard_vector_index(
@@ -199,6 +207,8 @@ fn rebuild_shard_vector_index(
     rotator_type: String,
     seed: u64,
     use_faster_config: bool,
+    rebuild_mode: String,
+    max_delta_ratio: f64,
 ) -> PyResult<String> {
     run_shard_vector_index(
         store_config,
@@ -213,7 +223,24 @@ fn rebuild_shard_vector_index(
         seed,
         use_faster_config,
         true,
+        rebuild_mode,
+        max_delta_ratio,
     )
+}
+
+/// Every data file the current index commit certifies it covers.
+///
+/// Commit-level coverage wins; legacy commits carry the file list on their
+/// segments instead.
+fn indexed_coverage(view: &IndexCommitView<VectorSegmentEntry>) -> Vec<String> {
+    match view.covered_files.as_deref() {
+        Some(coverage) => coverage.iter().map(|file| file.path.clone()).collect(),
+        None => view
+            .segments
+            .iter()
+            .flat_map(|segment| segment.data_files.iter().cloned())
+            .collect(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -230,6 +257,8 @@ fn run_shard_vector_index(
     seed: u64,
     use_faster_config: bool,
     force_rebuild: bool,
+    rebuild_mode: String,
+    max_delta_ratio: f64,
 ) -> PyResult<String> {
     let store = create_object_store(&store_config)?;
 
@@ -263,8 +292,8 @@ fn run_shard_vector_index(
         rotator_type,
         seed,
         use_faster_config,
-        rebuild_mode: "auto".to_string(),
-        max_delta_ratio: 1.0,
+        rebuild_mode: rebuild_mode.clone(),
+        max_delta_ratio: max_delta_ratio as f32,
     };
 
     // Build object_store_options for LakeSoulReader (converted from store_config)
@@ -275,16 +304,8 @@ fn run_shard_vector_index(
         .or_else(|| store_config.get("bucket").map(|b| format!("s3://{}", b)));
 
     let index_prefix = shard_index_prefix(&file_paths, IndexKind::Vector, &config.column_name);
-    let covered_files = file_paths.clone();
-    let builder = VectorShardIndexBuilder::new(
-        store.clone(),
-        config,
-        file_paths,
-        pk_columns,
-        SecretMap::from(object_store_options),
-        default_fs,
-    )
-    .with_index_prefix(index_prefix.clone());
+    let new_files = file_paths.clone();
+    let builder_store_options = SecretMap::from(object_store_options);
 
     let runtime = Runtime::new().map_err(|e| {
         PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
@@ -308,25 +329,75 @@ fn run_shard_vector_index(
             ))
         })?;
 
-        let (mode, builder, base_pin) = match &resolved {
+        // The same drift policy as the datafusion writer paths: once any
+        // cluster's delta/base ratio passes ``max_delta_ratio`` the shard is
+        // retrained from its complete indexed file set instead of appending
+        // another delta. Without this the python write path appended deltas
+        // forever, keeping the first commit's centroids and losing InnerProduct
+        // probe quality on 200+-dimensional data.
+        let make_builder = |files: Vec<String>, config: VectorIndexConfig| {
+            VectorShardIndexBuilder::new(
+                store.clone(),
+                config,
+                files,
+                pk_columns.clone(),
+                builder_store_options.clone(),
+                default_fs.clone(),
+            )
+            .with_index_prefix(index_prefix.clone())
+        };
+        let (mode, builder, base_pin, covered_files) = match &resolved {
             Some(view) if !force_rebuild => {
-                let resolved = to_resolved_shard(&index_prefix, view).map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                        "failed to serialize vector index segments: {e}"
-                    ))
-                })?;
-                let pins = [(index_prefix.clone(), view.commit_id)];
-                let pin = catalog
-                    .acquire_pinned_read_views(&pins, "python-vector-build")
-                    .await
-                    .map_err(|error| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "vector index build could not pin captured base at '{index_prefix}': {error}"
+                let drift = config.rebuild_mode.eq_ignore_ascii_case("auto")
+                    && view
+                        .cluster_stats()
+                        .iter()
+                        .any(|cluster| cluster.delta_ratio() > config.max_delta_ratio);
+                if drift {
+                    let mut all_files = indexed_coverage(view);
+                    all_files.extend(new_files.iter().cloned());
+                    all_files.sort_unstable();
+                    all_files.dedup();
+                    log::info!(
+                        "vector shard '{index_prefix}' drifted past max_delta_ratio={}; rebuilding from {} files",
+                        config.max_delta_ratio,
+                        all_files.len()
+                    );
+                    (
+                        CommitMode::Rebuild,
+                        make_builder(all_files.clone(), config.clone()),
+                        None,
+                        all_files,
+                    )
+                } else {
+                    let resolved = to_resolved_shard(&index_prefix, view).map_err(|e| {
+                        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                            "failed to serialize vector index segments: {e}"
                         ))
                     })?;
-                (CommitMode::Delta, builder.with_base(resolved), Some(pin))
+                    let pins = [(index_prefix.clone(), view.commit_id)];
+                    let pin = catalog
+                        .acquire_pinned_read_views(&pins, "python-vector-build")
+                        .await
+                        .map_err(|error| {
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "vector index build could not pin captured base at '{index_prefix}': {error}"
+                            ))
+                        })?;
+                    (
+                        CommitMode::Delta,
+                        make_builder(new_files.clone(), config.clone()).with_base(resolved),
+                        Some(pin),
+                        new_files.clone(),
+                    )
+                }
             }
-            _ => (CommitMode::Rebuild, builder, None),
+            _ => (
+                CommitMode::Rebuild,
+                make_builder(new_files.clone(), config.clone()),
+                None,
+                new_files.clone(),
+            ),
         };
         let check_base_pin = || -> PyResult<()> {
             if let Some(pin) = &base_pin {

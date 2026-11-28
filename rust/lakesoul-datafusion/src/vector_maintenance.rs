@@ -770,7 +770,20 @@ async fn maintain_source_snapshot(
             let build_started = std::time::Instant::now();
             let mut mode = CommitMode::Rebuild;
             let mut built = None;
-            if let (Some(start), Some(base)) = (pending_start, base) {
+            // Apply the same drift policy as the inline writer. The background
+            // catch-up used to append deltas forever, so an incrementally
+            // loaded index kept its first commit's centroids and its probe
+            // quality decayed with every commit (large for InnerProduct at
+            // 200+ dimensions). Once any cluster's delta/base ratio passes the
+            // configured threshold, retrain from the complete captured shard
+            // snapshot instead of appending another delta.
+            let should_rebuild = config.rebuild_mode.eq_ignore_ascii_case("auto")
+                && base.is_some_and(|view| {
+                    view.cluster_stats()
+                        .iter()
+                        .any(|cluster| cluster.delta_ratio() > config.max_delta_ratio)
+                });
+            if !should_rebuild && let (Some(start), Some(base)) = (pending_start, base) {
                 // Publication-admission throttle: the background catch-up may
                 // publish a proof that lags the live DATA frontier, and each such
                 // publication costs a mutation object write plus a catalog

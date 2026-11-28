@@ -1,56 +1,56 @@
 {
-  "dataset": "glove",
+  "dataset": "deep",
   "group": "small",
   "nlist": 64,
   "nprobe": 8,
   "base_size": 50000,
   "batch": 2000,
   "rounds": 5,
-  "dim": 200,
+  "dim": 96,
   "metric": "IP",
   "filesystem": "local",
-  "create_table_ms": 2.3,
+  "create_table_ms": 2.2,
   "load": {
     "chunks": 25,
-    "total_ms": 5925.7,
-    "p50_ms": 235.9,
-    "p95_ms": 284.9,
-    "rows_per_s": 8437.9
+    "total_ms": 4705.5,
+    "p50_ms": 175.8,
+    "p95_ms": 276.8,
+    "rows_per_s": 10625.9
   },
   "search_after_load": {
     "queries": 200,
-    "p50_ms": 29.24,
-    "p95_ms": 30.96,
-    "qps": 33.28,
-    "recall_at_10": 0.506
+    "p50_ms": 22.79,
+    "p95_ms": 24.14,
+    "qps": 42.64,
+    "recall_at_10": 0.946
   },
   "upsert": {
     "rounds": 5,
     "batch": 2000,
-    "p50_ms": 320.7,
-    "p95_ms": 333.5,
-    "total_ms": 1599.6,
-    "rows_per_s": 6251.5
+    "p50_ms": 212.7,
+    "p95_ms": 229.4,
+    "total_ms": 1074.9,
+    "rows_per_s": 9302.9
   },
   "search_after_upserts": {
     "queries": 200,
-    "p50_ms": 33.99,
-    "p95_ms": 36.08,
-    "qps": 29.06,
-    "recall_at_10": 0.514
+    "p50_ms": 28.24,
+    "p95_ms": 29.56,
+    "qps": 35.02,
+    "recall_at_10": 0.946
   },
   "rebuild": {
-    "elapsed_ms": 582.7,
+    "elapsed_ms": 417.1,
     "summary": {
       "status": "ok",
-      "table_name": "ann_bench_glove_small_ip",
+      "table_name": "ann_bench_deep_small_ip",
       "columns": [
         "vec"
       ],
       "results": [
         {
           "status": "ok",
-          "table_name": "ann_bench_glove_small_ip",
+          "table_name": "ann_bench_deep_small_ip",
           "partitions_total": 1,
           "partitions_processed": 1,
           "details": [
@@ -58,7 +58,7 @@
               "status": "ok",
               "shards_total": 4,
               "shards_succeeded": 4,
-              "table_path": "/tmp/lakesoul-ann-bench/glove-small-IP-1795890087",
+              "table_path": "/tmp/lakesoul-ann-bench/deep-small-IP-1795891135",
               "partition_desc": "-5",
               "vector_column": "vec"
             }
@@ -70,10 +70,10 @@
   },
   "search_after_rebuild": {
     "queries": 200,
-    "p50_ms": 3.24,
-    "p95_ms": 4.5,
-    "qps": 277.63,
-    "recall_at_10": 0.805
+    "p50_ms": 2.67,
+    "p95_ms": 3.03,
+    "qps": 344.12,
+    "recall_at_10": 0.937
   },
   "cleaned": true
 }

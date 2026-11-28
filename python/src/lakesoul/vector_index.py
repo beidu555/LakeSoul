@@ -75,6 +75,8 @@ def _build_shard(
         rotator_type=config.get("rotator_type", "FhtKac"),
         seed=config.get("seed", 42),
         use_faster_config=config.get("use_faster_config", True),
+        rebuild_mode=config.get("rebuild_mode", "auto"),
+        max_delta_ratio=float(config.get("max_delta_ratio", 1.0)),
     )
 
 
