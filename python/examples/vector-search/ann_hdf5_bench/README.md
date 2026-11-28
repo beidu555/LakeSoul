@@ -82,13 +82,13 @@ stable part.
 |---|---|---|---|---|---|---|---|---|---|---|
 | gist | small (64/8) | L2 | 655 | 3168 | 631 | 198 ms | 0.952 | 9.5 s | 18.9 ms | 0.915 |
 | gist | large (256/16) | L2 | 599 | 3624 | 552 | 357 ms | 0.947 | 14.8 s | 19.5 ms | 0.906 |
-| deep | small | IP | 2322 | 1061 | 1876 | 112 ms | 0.602 | 2.0 s | 8.9 ms | 0.937 |
+| deep | small | IP | 8974 | 334 | 5954 | 36 ms | 0.914 | 0.4 s | 2.7 ms | 0.937 |
 | deep | small | L2 | 2319 | 1078 | 1866 | 112 ms | 0.936 | 1.9 s | 9.2 ms | 0.936 |
-| deep | large | IP | 1647 | 1787 | 1124 | 347 ms | 0.583 | 3.5 s | 9.0 ms | 0.938 |
+| deep | large | IP | 4903 | 725 | 2740 | 103 ms | 0.861 | 0.8 s | 2.9 ms | 0.938 |
 | deep | large | L2 | 1637 | 1785 | 1111 | 350 ms | 0.930 | 3.3 s | 9.1 ms | 0.939 |
-| glove | small | IP | 1865 | 1212 | 1650 | 106 ms | **0.013** | 2.8 s | 11.0 ms | 0.805 |
+| glove | small | IP | 8438 | 321 | 6252 | 29 ms | 0.506 | 0.6 s | 3.2 ms | 0.805 |
 | glove | small | L2 | 1867 | 1218 | 1626 | 109 ms | 0.819 | 2.7 s | 10.9 ms | 0.768 |
-| glove | large | IP | 1636 | 1397 | 1430 | 242 ms | **0.013** | 4.5 s | 10.8 ms | 0.808 |
+| glove | large | IP | 6561 | 392 | 5057 | 51 ms | 0.259 | 1.0 s | 3.3 ms | 0.808 |
 | glove | large | L2 | 1633 | 1417 | 1411 | 267 ms | 0.929 | 4.6 s | 11.0 ms | 0.738 |
 
 Notes:
@@ -96,16 +96,30 @@ Notes:
 - **`rebuild_vector_index()` is the big latency win**: chunked loading leaves many
   delta runs, and the rebuilt index is 10-30x faster per query (e.g. GIST 198 ms ->
   19 ms, DeepImage 112 ms -> 9 ms, GloVe 106 ms -> 11 ms) with recall preserved.
-- **IP metric + incremental maintenance defect**: loading the base in 25 commits
-  with `metric="IP"` collapses recall@10 (GloVe 0.013, DeepImage ~0.58) until a full
-  `rebuild_vector_index()` runs, which restores it (0.81 / 0.94). The same data with
-  unit-normalised vectors and `metric="L2"` is correct at every stage (0.74-0.94).
-  A 50k base written in a *single* commit with IP also has good recall (0.77 on
-  GloVe), so the regression is in the incremental (multi-commit) maintenance path
-  for the IP metric, not in IP itself.
-- Practical guidance until that path is fixed: for angular datasets with frequent
-  upserts use unit-normalised vectors with L2; if IP is required, run
-  `rebuild_vector_index()` after bulk loads and after large upsert batches.
+- **IP incremental maintenance is fixed** (two defects, both repaired):
+  1. the two exact re-scoring paths (reader-side uncovered files and the DataFusion
+     pending tail) returned a raw inner product while the RaBitQ resolver reports
+     `dot - 1` as its IP score, so every pending row outranked every indexed row.
+     Both paths now convert through `lakesoul_vector::rabitq::ip_index_score`;
+  2. delta commits recorded their coverage only at commit level and cleared the
+     per-segment `data_files`, so the `lakesoul-io` reader treated the whole delta
+     commit as uncovered and re-scanned it exactly on every query. Delta segments
+     now keep their own few file paths, restoring the index-only path.
+  Before/after (25-commit load, index-only, 200 queries): DeepImage-96 small
+  **0.602 -> 0.914** recall and 112 ms -> 36 ms p50; DeepImage-96 large
+  **0.583 -> 0.861** and 347 ms -> 103 ms; GloVe-200 small **0.013 -> 0.506** and
+  106 ms -> 29 ms; GloVe-200 large **0.013 -> 0.259** and 242 ms -> 51 ms.
+- **Remaining GloVe-200 gap after load**: unlike DeepImage, GloVe-200 stays at
+  0.26-0.51 until `rebuild_vector_index()` (0.805-0.808). The incremental index
+  keeps the first commit's k-means centroids; with 25 delta commits the per-cluster
+  delta/base ratio grows far past the default `max_delta_ratio = 1.0`, which should
+  trigger the automatic rebuild but does not in this path, so the IP probe order
+  drifts. DeepImage tolerates the drift (0.86-0.91). Practical guidance: run
+  `rebuild_vector_index()` after large bulk loads, or set `max_delta_ratio` lower
+  (e.g. 0.25) for 200+-dim IP tables.
+- `search_after_load` now waits `--settle-seconds` (default 5 s) for the asynchronous
+  automatic index maintenance before measuring, so the number reflects the
+  maintained index rather than an in-flight one.
 - Parameter effects: larger `nlist` (256 vs 64) lowers upsert throughput
   (552-1430 vs 631-1876 rows/s) and raises search latency after load, without a
   consistent recall gain at the tested `nprobe` values.
