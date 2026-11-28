@@ -196,10 +196,35 @@ impl Args {
 }
 
 fn main() {
-    if let Err(error) = run() {
+    let outcome = run();
+    dump_object_store_accounting();
+    if let Err(error) = outcome {
         eprintln!("vector maintenance failed: {error}");
         std::process::exit(1);
     }
+}
+
+/// Prints the object-store request/byte totals when the accounting switch is
+/// on. Consolidation rewrite amplification is measured from this line: the
+/// worker runs as its own process, so the probe cannot snapshot its counters.
+fn dump_object_store_accounting() {
+    if !lakesoul_io::object_store_metrics::vector_io_accounting_enabled() {
+        return;
+    }
+    let snapshot = lakesoul_io::object_store_metrics::vector_io_snapshot();
+    println!(
+        "VECTOR_IO_ACCOUNT {}",
+        serde_json::json!({
+            "gets": snapshot.gets, "heads": snapshot.heads,
+            "ranges": snapshot.ranges, "lists": snapshot.lists,
+            "puts": snapshot.puts, "deletes": snapshot.deletes,
+            "get_bytes": snapshot.get_bytes, "put_bytes": snapshot.put_bytes,
+            "segment_gets": snapshot.segment_gets,
+            "segment_bytes": snapshot.segment_bytes,
+            "data_gets": snapshot.data_gets, "data_bytes": snapshot.data_bytes,
+            "other_gets": snapshot.other_gets, "other_bytes": snapshot.other_bytes,
+        })
+    );
 }
 
 fn run() -> Result<(), rootcause::Report> {
