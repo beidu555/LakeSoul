@@ -271,6 +271,37 @@
 
 **下一步（若重试该方向）**：先把"缓存命中"和"HEAD 探测"计入成本口径，再设计不增加请求数的提升策略（例如命中时才提升、或直接用 HEAD+整取替代 range，而不是两者都发），然后重新预注册门槛。
 
+### 3.16 P2 合并（consolidation）写放大基线（MinIO，2026-11-28）
+
+在维护 worker 的进程退出时输出 `VECTOR_IO_ACCOUNT`（新增，env-gated），对其 `--once --profile=maintenance` 的一次合并做 IO 归因。MinIO 表：9 个提交代、8 轮增量 upsert（n=2000/batch=500/nlist=16）。
+
+**worker 报告**：
+```
+consolidated_shards: 1, consolidated_runs: 4
+EncodedCompactionStats { physical_before: 964, live_after: 450,
+  bytes_before: 118,836, bytes_after: 49,662,
+  segments_before: 32, segments_after: 4 }
+consolidation_elapsed: 83.9 ms
+```
+
+**对象存储 IO（单次合并）**：
+
+| 指标 | 值 |
+|---|---|
+| 读请求 | 56 get + **40 head** + 0 range |
+| 读字节 | 172,174 B（segment 118,836 = bytes_before；other 53,338） |
+| 写请求 | **4 PUT** |
+| 写字节 | **49,662 B（= bytes_after）** |
+| **写放大（out/in 字节）** | **0.418** |
+| 段数 | 32 → 4（−87.5%） |
+| 行数（物理→活跃） | 964 → 450 |
+
+**结论**：
+1. 合并的**字节效率很好**（输出仅输入字节的 42%，段数 −87.5%），不是写字节放大问题；
+2. **请求数放大明显**：一次合并 = **100 个对象存储请求**（56 get + 40 head + 4 put），其中 **40 次 HEAD** 是主要可优化项（每 segment/输出对象的校验探测）；
+3. 3 个可能方向（均需评审，因涉及 proof/lease/segment 校验语义）：HEAD 结果缓存/批量校验、合并输出 PUT 合并（受 `index_shard` 命名约束）、以及把 32 个输入 segment 的读取合并为更少的 range 读取（输入本身是独立对象，S3 无法跨对象合并）；
+4. 该基线可用于 P2"tiered 合并 + 预算限速"的收益评估：预算限速可降低合并对前台请求的挤占，但不会减少上述 100 次请求。
+
 ## 4. 测量方案
 ## 4. 测量方案
 
