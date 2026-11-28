@@ -347,3 +347,22 @@ consolidation_elapsed: 83.9 ms
 - **测量纪律**：冷读必须关缓存或用冷进程；写路径用窗口作用域路径记录；**请求数口径可信、字节口径待修**；
 - **所有开关默认保持原行为**（读缓存默认 0=关闭），升级不改现网语义；
 - 剩余最大项（对象打包/centroid 包，可再降 16 GET / 17 PUT）受 `index_shard` 语义与 GC 注册约束，需单独评审。
+
+## 7. 阶段五收尾：结论与决策请求（blocked on decision）
+
+**已完成（约束内可做的全部）**：
+- 测量底座：`LAKESOUL_VECTOR_IO_ACCOUNT` / `LAKESOUL_VECTOR_IO_PATHS`（窗口作用域）/ 对象类别分桶 / bench 每查询与每 upsert 快照 / worker 退出汇总；
+- 基线：冷查询（16 GET/220 KB 小表；大表 eager 64 GET/2.1 MB、lazy 冷 287 KB）、增量 upsert（17 PUT/68.5 KB + 16 centroid GET）、**consolidation（100 请求：56 get+40 head+4 put，写放大 0.42×，段数 −87.5%）**；
+- 交付：部署指南（eager/lazy 选择、测量纪律）；
+- 负结果（均已回滚）：自适应 nprobe、小范围读缓存；
+- 已定位但受硬约束阻塞的优化：对象打包（16 GET/17 PUT→1–2）、HEAD 批量化（40→更少）、centroid 独立对象。
+
+**阻塞原因（需用户决策，已持续多轮）**：
+剩余所有能显著降低 S3 请求数的改动都需要改动以下之一，均属于阶段五"禁止修改"清单：
+1. `index_shard` 的 segment 文件名/offset 语义（对象打包、输出 PUT 合并）；
+2. 派生对象的 GC 注册（centroid/打包对象回收）；
+3. consolidation 的 proof/segment 校验语义（HEAD 批量化/缓存）。
+
+**决策选项**：
+- **方案 A（推荐，约束内收尾）**：接受阶段性成果（测量底座 + 部署指南 + 3 份负结果），把"对象打包/centroid 包"作为独立设计评审议题另立阶段；
+- **方案 B（需放行）**：授权单独评审"向量索引派生对象的打包与 GC 注册"范围，评估后实施（预计冷查询 GET 16→1–2、upsert 17 PUT→1–2）。
