@@ -690,6 +690,9 @@ impl ObjectStore for MonitoredObjectStore {
                             let head_result =
                                 self.inner.get_opts(location, head_opts).await;
                             record_request(self.kind, "head", head_started, &head_result);
+                            if head_result.is_ok() {
+                                account_head();
+                            }
                             if let Ok(result) = &head_result {
                                 cache.put_object_size(store, location, result.meta.size);
                             }
@@ -722,6 +725,9 @@ impl ObjectStore for MonitoredObjectStore {
                                 .get_opts(location, GetOptions::default())
                                 .await;
                             record_request(self.kind, "get", started, &full);
+                            if full.is_ok() {
+                                account_get(location);
+                            }
                             if let Ok(full) = full {
                                 let meta = full.meta.clone();
                                 let attributes = full.attributes.clone();
@@ -731,6 +737,7 @@ impl ObjectStore for MonitoredObjectStore {
                                     ReadClass::Data,
                                     bytes.len() as u64,
                                 );
+                                record_read_path(location, bytes.len() as u64);
                                 cache.put_object(
                                     store,
                                     location,
@@ -879,6 +886,7 @@ impl ObjectStore for MonitoredObjectStore {
         record_span_request(&span, &result);
         if let Ok(chunks) = &result {
             account_ranges(location);
+            account_read_path(location);
             let bytes: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
             record_read_path(location, bytes);
             record_counted_span_bytes(&span, self.kind, "get_ranges", bytes);
