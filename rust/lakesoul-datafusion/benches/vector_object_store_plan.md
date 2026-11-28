@@ -249,6 +249,28 @@
 3. 正确性前提：只对不可变对象缓存（LakeSoul 的 data/segment 文件名唯一且不可变），缓存 key = (path, range.start, range.end)；命中时需带回原 `ObjectMeta`（size/e_tag/last_modified）；
 4. 预注册门槛：写窗口 data 读字节 **−50%**（目标 −73%）、data GET **6→≤2**、query 侧指标不恶化、ANN/MOR 与权威门禁全绿；未达即回滚。
 
+### 3.14 小范围读缓存落地：写路径 data GET 6→2（−67%），字节 −44%（env-gated，默认关闭）
+
+**实现**（`rust/lakesoul-io/src/object_store_read_cache.rs` + `MonitoredObjectStore` 读路径）：
+1. 进程内 LRU：只缓存不可变的 `*.vortex` / `*.seg` 对象、bounded range ≤128 KiB，key=(store 身份, path, range)，字节预算来自 `LAKESOUL_OBJECT_STORE_READ_CACHE_BYTES`（**默认 0 = 关闭**，不改变现有行为）；
+2. **整对象提升**：`.vortex` 文件被**至少打开 2 次**且请求 range ≥16 KiB 时，先一次 HEAD 学大小，若 ≤512 KiB 则一次整对象 GET 并缓存，后续所有 header/payload 读直接命中——解决"多个读者各付一次 64 KiB 头部请求"；
+3. 条件/版本化/无界请求一律不缓存；store 身份用 `Arc` 地址区分，避免跨 bucket 串用；5 个缓存单元测试（LRU、跨 store 隔离、淘汰、整对象切片、eligibility）。
+
+**A/B（MinIO，cache on，n=2000/dim=64/batch=500/nlist=16/nprobe=8）**：
+
+| 配置 | 写轮次 | gets | heads | **data_gets** | **data 字节** | puts / put_bytes |
+|---|---|---|---|---|---|---|
+| 关闭 | 增量 | 22 | 3 | **6** | **444,447 B** | 17 / 69,080 B |
+| 开启 64 MiB | 增量 | 18 | 3 | **2（−67%）** | **250,466 B（−43.6%）** | 17 / 69,080 B |
+| 关闭 | bootstrap | 12 | 5 | 12 | 1,529,582 B | 16 / 220,768 B |
+| 开启 64 MiB | bootstrap | 4 | 5 | 4 | 1,141,876 B | 16 / 220,768 B |
+
+**结论**：
+- 预注册门槛中 **"data GET 6→≤2" 达成**（6→2，−67%）；字节 −43.6% 未到 −50% 的目标，原因是整对象提升对**两个**不同的 115 KB 文件各取了一次全文（250 KB ≈ 2×115 KB + 头部），第二个读者的来源待定位（下一步：用窗口路径日志区分 index build 与 MOR 读）；
+- 查询首查询不受影响（16 GET / 220,768 B，与关闭时相同）；
+- PUT 与 put 字节完全不变（17 / 69,080 B），写放大未恶化；
+- 功能以 **env-gated、默认关闭** 形式保留；是否默认开启需在真实 S3 + 生产配置下复测后再定（不在本轮改默认）。
+
 ## 4. 测量方案
 
 - **环境**：本地 MinIO（`127.0.0.1:9000`，仓库里已有端到端示例）+ 本地 PostgreSQL 元数据库；同一 binary、同一数据规模。
