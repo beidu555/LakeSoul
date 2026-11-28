@@ -67,6 +67,27 @@
 10. **合并预算与限速**：字节预算 + 速率上限，避免维护窗口打满 S3 带宽。
 11. **多租户/多 shard 公平缓存**：按配额淘汰，避免热 cluster 被挤出造成他人读放大。
 
+## 3.5 P0-0 测量底座（已完成）
+
+**实现**（env-gated，默认关闭，不改任何请求行为）：
+
+- `rust/lakesoul-io/src/object_store_metrics.rs`：新增进程级请求计数 `VectorIoSnapshot`（gets / heads / ranges / lists / puts / deletes / get_bytes / put_bytes），由 `LAKESOUL_VECTOR_IO_ACCOUNT=1` 开启；计数点放在已有 `MonitoredObjectStore` 包装器里（GET/PUT/range/list/delete 与 payload 字节），因此对所有对象存储路径一致生效。
+- `rust/lakesoul-datafusion/benches/vector_upsert_bench.rs`：每次测量前/后取快照并做差，写入每个查询样本的 `io` 字段和汇总 `io_accounting`（`gets_per_query`、`read_requests_per_query`、`get_bytes_per_query` 等），同时打印一行 `VECTOR_IO_ACCOUNT {...}` 便于 probe 解析。
+
+**基线（本机 local FS，Vortex，n=2000，dim=64，nlist=16，nprobe=16，topk=10；仅计数/字节可迁移，绝对延迟不可迁移）**：
+
+| 场景 | GET/查询 | HEAD/查询 | 传输字节/查询 |
+|---|---|---|---|
+| cache off（冷读，index rerank） | **16.0** | ~1.0 | **220,768 B** |
+| cache on（内存 shard cache 命中） | 0 | 0 | 0 |
+| cache off（exact rerank） | 2.0–3.0 | 1.0 | 502,651 B |
+
+**关键发现与测量协议**：
+
+1. 冷查询的读放大是 **每个探测 cluster 一次 GET**（16 ≈ nprobe），与"一 cluster 一对象"的布局假设吻合——这正是 P0-1 对象打包要消除的；
+2. 内存 shard cache 命中后对象存储请求为 **0**，因此"每查询读放大"必须用 `LAKESOUL_VECTOR_CACHE=0 LAKESOUL_CACHE=0`（或每查询冷进程）测量，否则会得到 0 的假基线；
+3. 后续 MinIO/S3 基线需在相同表规模下重跑，并额外记录 P50/P95 与 QPS（MinIO 绝对延迟远低于 S3，需用延迟注入校准）。
+
 ## 4. 测量方案
 
 - **环境**：本地 MinIO（`127.0.0.1:9000`，仓库里已有端到端示例）+ 本地 PostgreSQL 元数据库；同一 binary、同一数据规模。

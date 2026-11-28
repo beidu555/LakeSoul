@@ -36,6 +36,9 @@ use lakesoul_datafusion::vector_index::{
 };
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_io::index::prefix::derive_index_prefixes;
+use lakesoul_io::object_store_metrics::{
+    VectorIoSnapshot, vector_io_accounting_enabled, vector_io_snapshot,
+};
 use lakesoul_io::writer::async_writer::FlushOutput;
 use lakesoul_metadata::index_catalog::VectorCatalog;
 use lakesoul_metadata::utils::qualify_path;
@@ -1208,10 +1211,32 @@ async fn measure_sql(
     let mut rss_peak = before["rss_kib"].as_u64();
     let mut error = None;
     let mut failed_call_ms = None;
+    let io_accounting = vector_io_accounting_enabled();
+    let mut io_totals = VectorIoSnapshot::default();
+    let mut accumulate_io = |io: &VectorIoSnapshot| {
+        io_totals.gets += io.gets;
+        io_totals.heads += io.heads;
+        io_totals.ranges += io.ranges;
+        io_totals.lists += io.lists;
+        io_totals.puts += io.puts;
+        io_totals.deletes += io.deletes;
+        io_totals.get_bytes += io.get_bytes;
+        io_totals.put_bytes += io.put_bytes;
+    };
     for i in 0..calls {
         let qi = i % statements.len();
+        let io_before = if io_accounting {
+            Some(vector_io_snapshot())
+        } else {
+            None
+        };
         let (result, elapsed, counters, diagnostics) =
             timed_sql(ctx, &statements[qi]).await;
+        let io =
+            io_before.map(|before| VectorIoSnapshot::delta(vector_io_snapshot(), before));
+        if let Some(io) = &io {
+            accumulate_io(io);
+        }
         for (name, value) in &diagnostics {
             *diagnostic_counters.entry(name.clone()).or_default() += value;
         }
@@ -1225,7 +1250,11 @@ async fn measure_sql(
         samples.push(json!({"query_index": qi, "latency_ms": elapsed,
             "workload_class": if qi < targeted_queries { "recent-overwrite" } else { "broad" },
             "path_class": class, "status": if result.is_ok() { "ok" } else { "error" },
-            "counters": counters, "vector_diagnostics": diagnostics}));
+            "counters": counters, "vector_diagnostics": diagnostics,
+            "io": io.map(|io| json!({"gets": io.gets, "heads": io.heads,
+                "ranges": io.ranges, "lists": io.lists, "puts": io.puts,
+                "deletes": io.deletes, "get_bytes": io.get_bytes,
+                "put_bytes": io.put_bytes}))}));
         match result {
             Ok(batches) => {
                 timings.push(elapsed);
@@ -1269,6 +1298,25 @@ async fn measure_sql(
         }
     }
     let measured_calls = timings.len();
+    let io_report = if io_accounting {
+        let q = measured_calls.max(1) as f64;
+        let report = json!({
+            "queries": measured_calls,
+            "requests": io_totals.total_requests(),
+            "read_requests": io_totals.read_requests(),
+            "gets": io_totals.gets, "heads": io_totals.heads,
+            "ranges": io_totals.ranges, "lists": io_totals.lists,
+            "puts": io_totals.puts, "deletes": io_totals.deletes,
+            "get_bytes": io_totals.get_bytes, "put_bytes": io_totals.put_bytes,
+            "gets_per_query": io_totals.gets as f64 / q,
+            "read_requests_per_query": io_totals.read_requests() as f64 / q,
+            "get_bytes_per_query": io_totals.get_bytes as f64 / q,
+        });
+        println!("VECTOR_IO_ACCOUNT {report}");
+        report
+    } else {
+        Value::Null
+    };
     json!({"status": if error.is_some() { "error" } else { "ok" }, "error": error,
         "failed_call_ms": failed_call_ms, "successful_calls": measured_calls,
         "latency": distribution(&timings, measured_calls),
@@ -1284,6 +1332,7 @@ async fn measure_sql(
         "unclassified_fraction": if measured_calls == 0 { None } else {
             Some(classes.get("unknown").copied().unwrap_or(0) as f64 / measured_calls as f64)
         },
+        "io_accounting": io_report,
         "path_samples": samples, "counter_scope": "executed-physical-plan; MOR precedence over tail over index-only; absent counters remain unknown",
         "tail_input_bytes_are_physical_io": false,
         "resources_before": before, "resources_after": process_memory(),
