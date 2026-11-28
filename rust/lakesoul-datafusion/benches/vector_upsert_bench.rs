@@ -37,8 +37,8 @@ use lakesoul_datafusion::vector_index::{
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_io::index::prefix::derive_index_prefixes;
 use lakesoul_io::object_store_metrics::{
-    VectorIoSnapshot, vector_io_accounting_enabled, vector_io_paths_enabled,
-    vector_io_snapshot, vector_io_take_paths,
+    VectorIoSnapshot, vector_io_accounting_enabled, vector_io_paths_begin,
+    vector_io_paths_enabled, vector_io_paths_end, vector_io_snapshot,
 };
 use lakesoul_io::writer::async_writer::FlushOutput;
 use lakesoul_metadata::index_catalog::VectorCatalog;
@@ -1794,6 +1794,7 @@ async fn run_execute_case(
         // Metric snapshots bracket the call but are taken outside its timer.
         let metrics_before = bench_metric_snapshot();
         let io_before = vector_io_accounting_enabled().then(vector_io_snapshot);
+        vector_io_paths_begin();
         let t = Instant::now();
         let api_error = if a.writers <= 1 {
             table
@@ -1829,7 +1830,7 @@ async fn run_execute_case(
         let io_write =
             io_before.map(|before| VectorIoSnapshot::delta(vector_io_snapshot(), before));
         let read_paths_json = if vector_io_paths_enabled() {
-            let paths: Vec<_> = vector_io_take_paths()
+            let paths: Vec<_> = vector_io_paths_end()
                 .into_iter()
                 .map(|(path, bytes)| json!({"path": path, "bytes": bytes}))
                 .collect();
