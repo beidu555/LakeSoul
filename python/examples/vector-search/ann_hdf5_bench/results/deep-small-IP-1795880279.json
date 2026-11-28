@@ -1,0 +1,79 @@
+{
+  "dataset": "deep",
+  "group": "small",
+  "nlist": 64,
+  "nprobe": 8,
+  "base_size": 50000,
+  "batch": 2000,
+  "rounds": 5,
+  "dim": 96,
+  "metric": "IP",
+  "filesystem": "local",
+  "create_table_ms": 2.4,
+  "load": {
+    "chunks": 25,
+    "total_ms": 21531.6,
+    "p50_ms": 862.7,
+    "p95_ms": 988.4,
+    "rows_per_s": 2322.2
+  },
+  "search_after_load": {
+    "queries": 200,
+    "p50_ms": 112.21,
+    "p95_ms": 120.89,
+    "qps": 8.69,
+    "recall_at_10": 0.602
+  },
+  "upsert": {
+    "rounds": 5,
+    "batch": 2000,
+    "p50_ms": 1061.0,
+    "p95_ms": 1095.0,
+    "total_ms": 5329.9,
+    "rows_per_s": 1876.2
+  },
+  "search_after_upserts": {
+    "queries": 200,
+    "p50_ms": 129.15,
+    "p95_ms": 144.4,
+    "qps": 7.56,
+    "recall_at_10": 0.611
+  },
+  "rebuild": {
+    "elapsed_ms": 2014.6,
+    "summary": {
+      "status": "ok",
+      "table_name": "ann_bench_deep_small_ip",
+      "columns": [
+        "vec"
+      ],
+      "results": [
+        {
+          "status": "ok",
+          "table_name": "ann_bench_deep_small_ip",
+          "partitions_total": 1,
+          "partitions_processed": 1,
+          "details": [
+            {
+              "status": "ok",
+              "shards_total": 4,
+              "shards_succeeded": 4,
+              "table_path": "/tmp/lakesoul-ann-bench/deep-small-IP-1795880279",
+              "partition_desc": "-5",
+              "vector_column": "vec"
+            }
+          ],
+          "vector_column": "vec"
+        }
+      ]
+    }
+  },
+  "search_after_rebuild": {
+    "queries": 200,
+    "p50_ms": 8.9,
+    "p95_ms": 11.15,
+    "qps": 103.45,
+    "recall_at_10": 0.937
+  },
+  "cleaned": true
+}
