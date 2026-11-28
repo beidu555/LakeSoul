@@ -82,6 +82,17 @@
 | cache on（内存 shard cache 命中） | 0 | 0 | 0 |
 | cache off（exact rerank） | 2.0–3.0 | 1.0 | 502,651 B |
 
+**MinIO（S3 协议）确认（2026-11-28，`vector-io-baseline` bucket，`s3://vector-io-baseline/bench1`）**：
+
+| 场景（index rerank，cache off） | GET/查询 | HEAD/查询 | 字节/查询 | P50 | P95 | 串行 QPS |
+|---|---|---|---|---|---|---|
+| MinIO 首查询（进程内首次） | 16.0 | 0.0 | 220,768 B | 20.9 ms | 20.9 ms | — |
+| MinIO 稳态（8 查询） | 16.0 | 0.0 | 220,768 B | 15.0 ms | 23.9 ms | 61.4 |
+
+- 请求数与字节和 local FS 完全一致（确定性的读布局），说明 MinIO 路径的计数可直接用于 S3 相对比较；
+- 绝对延迟在此次测量时受外部负载影响（loadavg ≈16，root 用户的 rustc 构建），**必须在 load<1 时重测**才能作为延迟基线；
+- 结论不变：**每查询 16 次 GET ≈ nprobe**，是 P0-1 打包要消除的核心读放大；字节 220,768 B 是 P0-2 码/数据分层要压缩的对象。
+
 **关键发现与测量协议**：
 
 1. 冷查询的读放大是 **每个探测 cluster 一次 GET**（16 ≈ nprobe），与"一 cluster 一对象"的布局假设吻合——这正是 P0-1 对象打包要消除的；
