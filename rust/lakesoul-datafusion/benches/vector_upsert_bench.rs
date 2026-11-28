@@ -1222,6 +1222,8 @@ async fn measure_sql(
         io_totals.deletes += io.deletes;
         io_totals.segment_gets += io.segment_gets;
         io_totals.other_gets += io.other_gets;
+        io_totals.data_gets += io.data_gets;
+        io_totals.data_bytes += io.data_bytes;
         io_totals.segment_bytes += io.segment_bytes;
         io_totals.other_bytes += io.other_bytes;
         io_totals.get_bytes += io.get_bytes;
@@ -1260,7 +1262,8 @@ async fn measure_sql(
                 "deletes": io.deletes, "get_bytes": io.get_bytes,
                 "put_bytes": io.put_bytes, "segment_gets": io.segment_gets,
                 "other_gets": io.other_gets, "segment_bytes": io.segment_bytes,
-                "other_bytes": io.other_bytes}))}));
+                "other_bytes": io.other_bytes, "data_gets": io.data_gets,
+                "data_bytes": io.data_bytes}))}));
         match result {
             Ok(batches) => {
                 timings.push(elapsed);
@@ -1316,6 +1319,8 @@ async fn measure_sql(
             "get_bytes": io_totals.get_bytes, "put_bytes": io_totals.put_bytes,
             "segment_gets": io_totals.segment_gets,
             "other_gets": io_totals.other_gets,
+            "data_gets": io_totals.data_gets,
+            "data_bytes": io_totals.data_bytes,
             "segment_bytes": io_totals.segment_bytes,
             "other_bytes": io_totals.other_bytes,
             "segment_gets_per_query": io_totals.segment_gets as f64 / q,
@@ -1830,6 +1835,7 @@ async fn run_execute_case(
                 "get_bytes": io.get_bytes, "put_bytes": io.put_bytes,
                 "segment_gets": io.segment_gets, "segment_bytes": io.segment_bytes,
                 "other_gets": io.other_gets, "other_bytes": io.other_bytes,
+                "data_gets": io.data_gets, "data_bytes": io.data_bytes,
                 "put_bytes_per_input_row": io.put_bytes as f64 / rows,
             })
         });

@@ -141,6 +141,24 @@
 3. **写前读放大**：每次增量 upsert 还要 **16 次 segment GET**（读取被更新 cluster 的既有 segment 才能合并/替换编码 run），加上 1 次其它 GET ≈ 17 次读——写放大在"请求"维度约为逻辑写入的 6–7 倍；
 4. 下一步优先级：先查清这 16 次 segment GET 是否**必要**（能否 append-only 追加 run 而不读旧 segment，或只读取必需的头部/索引），再考虑请求合并（受 `index_shard` 语义约束）。
 
+### 3.8 写路径 IO 归因（segment vs data vs other，MinIO，2026-11-28）
+
+在计分桶里增加 `*.vortex`（表数据文件）类别，重测同一 workload（n=2000、batch=500、nlist=16、nprobe=8、cache 开关对比）：
+
+| 轮次 | cache | GET | segment（centroid） | data | other | PUT |
+|---|---|---|---|---|---|---|
+| bootstrap 2000 行 | on | 12 | 0 | 12 / 1,529,582 B | 0 | 16 / 220,768 B |
+| 增量 500 行 | on | 22 | 16 / 4,432 B | **6 / 440,015 B** | 0 | 17 / 69,080 B |
+| bootstrap 2000 行 | off | 1 | 0 | 1 / 439,868 B | 0 | 16 / 220,768 B |
+| 增量 500 行 | off | 17 | 16 / 4,432 B | **1 / 114,964 B** | 0 | 17 / 68,499 B |
+
+**发现**：
+1. 16 次 segment GET **全部是 centroid range 读**（每次 277 B，共 4.4 KB），用于把新向量分配到 cluster；字节极少但请求数固定 16；
+2. 写路径真正的读放大来自 **data 文件**：cache off 时每次增量 upsert 读 1 个数据文件 115 KB（≈ 500 行 × 256 B 的 0.9×，属必要）；**cache on 时变成 6 次 GET / 440 KB**，大约是该数据文件的 3.8×——需要区分"必要的索引源读取"与"缓存预取/重复读"；
+3. 写字节仍是最小项（17 PUT / 68.5 KB，137 B/行），所以 S3 写路径的优化优先级是：**请求数（17 PUT + 16 centroid GET）→ data 读放大（cache on 440 KB）**。
+
+**下一轮**：给写路径的读取对象加 env-gated 路径记录（精确到对象名），判定 cache on 的 6 次 data GET 是"源文件重扫"还是"缓存预取"，再决定优化（源文件范围收窄 / 预取预算），门槛：增量 upsert 的 data 读字节 −50%、PUT 不增加、索引覆盖与 recall 不变。
+
 ## 4. 测量方案
 
 - **环境**：本地 MinIO（`127.0.0.1:9000`，仓库里已有端到端示例）+ 本地 PostgreSQL 元数据库；同一 binary、同一数据规模。

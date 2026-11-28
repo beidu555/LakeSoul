@@ -144,6 +144,8 @@ static VIO_PUTS: AtomicU64 = AtomicU64::new(0);
 static VIO_DELETES: AtomicU64 = AtomicU64::new(0);
 static VIO_SEGMENT_GETS: AtomicU64 = AtomicU64::new(0);
 static VIO_OTHER_GETS: AtomicU64 = AtomicU64::new(0);
+static VIO_DATA_GETS: AtomicU64 = AtomicU64::new(0);
+static VIO_DATA_BYTES: AtomicU64 = AtomicU64::new(0);
 static VIO_SEGMENT_BYTES: AtomicU64 = AtomicU64::new(0);
 static VIO_OTHER_BYTES: AtomicU64 = AtomicU64::new(0);
 static VIO_GET_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -174,6 +176,10 @@ pub struct VectorIoSnapshot {
     pub segment_gets: u64,
     /// `get`/`get_ranges` requests that address any other object.
     pub other_gets: u64,
+    /// `get`/`get_ranges` requests that address table data objects (`*.vortex`).
+    pub data_gets: u64,
+    /// Bytes returned from table data objects (`*.vortex`).
+    pub data_bytes: u64,
     /// Bytes returned by `get` and `get_ranges` from cluster segment objects.
     pub segment_bytes: u64,
     /// Bytes returned by `get` and `get_ranges` from any other object.
@@ -194,6 +200,8 @@ impl VectorIoSnapshot {
             lists: after.lists.saturating_sub(before.lists),
             segment_gets: after.segment_gets.saturating_sub(before.segment_gets),
             other_gets: after.other_gets.saturating_sub(before.other_gets),
+            data_gets: after.data_gets.saturating_sub(before.data_gets),
+            data_bytes: after.data_bytes.saturating_sub(before.data_bytes),
             segment_bytes: after.segment_bytes.saturating_sub(before.segment_bytes),
             other_bytes: after.other_bytes.saturating_sub(before.other_bytes),
             puts: after.puts.saturating_sub(before.puts),
@@ -219,8 +227,8 @@ impl VectorIoSnapshot {
             concat!(
                 "{{\"gets\":{},\"heads\":{},\"ranges\":{},\"lists\":{},",
                 "\"puts\":{},\"deletes\":{},\"get_bytes\":{},\"put_bytes\":{},",
-                "\"segment_gets\":{},\"other_gets\":{},",
-                "\"segment_bytes\":{},\"other_bytes\":{}}}"
+                "\"segment_gets\":{},\"other_gets\":{},\"data_gets\":{},",
+                "\"segment_bytes\":{},\"other_bytes\":{},\"data_bytes\":{}}}"
             ),
             self.gets,
             self.heads,
@@ -232,8 +240,10 @@ impl VectorIoSnapshot {
             self.put_bytes,
             self.segment_gets,
             self.other_gets,
+            self.data_gets,
             self.segment_bytes,
             self.other_bytes,
+            self.data_bytes,
         )
     }
 }
@@ -255,6 +265,8 @@ pub fn vector_io_snapshot() -> VectorIoSnapshot {
         deletes: VIO_DELETES.load(Ordering::Relaxed),
         segment_gets: VIO_SEGMENT_GETS.load(Ordering::Relaxed),
         other_gets: VIO_OTHER_GETS.load(Ordering::Relaxed),
+        data_gets: VIO_DATA_GETS.load(Ordering::Relaxed),
+        data_bytes: VIO_DATA_BYTES.load(Ordering::Relaxed),
         segment_bytes: VIO_SEGMENT_BYTES.load(Ordering::Relaxed),
         other_bytes: VIO_OTHER_BYTES.load(Ordering::Relaxed),
         get_bytes: VIO_GET_BYTES.load(Ordering::Relaxed),
@@ -272,22 +284,49 @@ pub fn vector_io_reset() {
     VIO_DELETES.store(0, Ordering::Relaxed);
     VIO_SEGMENT_GETS.store(0, Ordering::Relaxed);
     VIO_OTHER_GETS.store(0, Ordering::Relaxed);
+    VIO_DATA_GETS.store(0, Ordering::Relaxed);
+    VIO_DATA_BYTES.store(0, Ordering::Relaxed);
     VIO_SEGMENT_BYTES.store(0, Ordering::Relaxed);
     VIO_OTHER_BYTES.store(0, Ordering::Relaxed);
     VIO_GET_BYTES.store(0, Ordering::Relaxed);
     VIO_PUT_BYTES.store(0, Ordering::Relaxed);
 }
 
-/// Whether a path names an immutable cluster segment payload (`*.seg`).
-fn is_segment_path(path: &Path) -> bool {
-    path.as_ref().ends_with(".seg")
+/// Object class of an accounted read, by immutable object suffix.
+///
+/// `Seg` is the per-cluster index payload (`*.seg`), `Data` is a table data
+/// file (`*.vortex`) and `Other` is metadata/anything else. The classes exist
+/// because an upsert reads both kinds: index centroids from segments and the
+/// committed data it is indexing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadClass {
+    Seg,
+    Data,
+    Other,
+}
+
+fn read_class(path: &Path) -> ReadClass {
+    let path = path.as_ref();
+    if path.ends_with(".seg") {
+        ReadClass::Seg
+    } else if path.ends_with(".vortex") {
+        ReadClass::Data
+    } else {
+        ReadClass::Other
+    }
 }
 
 fn account_read_path(path: &Path) {
-    if is_segment_path(path) {
-        VIO_SEGMENT_GETS.fetch_add(1, Ordering::Relaxed);
-    } else {
-        VIO_OTHER_GETS.fetch_add(1, Ordering::Relaxed);
+    match read_class(path) {
+        ReadClass::Seg => {
+            VIO_SEGMENT_GETS.fetch_add(1, Ordering::Relaxed);
+        }
+        ReadClass::Data => {
+            VIO_DATA_GETS.fetch_add(1, Ordering::Relaxed);
+        }
+        ReadClass::Other => {
+            VIO_OTHER_GETS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -333,21 +372,33 @@ fn account_delete() {
 fn account_get_bytes(path: &Path, bytes: u64) {
     if vector_io_accounting_enabled() {
         VIO_GET_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if is_segment_path(path) {
-            VIO_SEGMENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        } else {
-            VIO_OTHER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        match read_class(path) {
+            ReadClass::Seg => {
+                VIO_SEGMENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
+            ReadClass::Data => {
+                VIO_DATA_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
+            ReadClass::Other => {
+                VIO_OTHER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
         }
     }
 }
 
-fn account_get_bytes_kind(is_segment: bool, bytes: u64) {
+fn account_get_bytes_kind(class: ReadClass, bytes: u64) {
     if vector_io_accounting_enabled() {
         VIO_GET_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if is_segment {
-            VIO_SEGMENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        } else {
-            VIO_OTHER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        match class {
+            ReadClass::Seg => {
+                VIO_SEGMENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
+            ReadClass::Data => {
+                VIO_DATA_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
+            ReadClass::Other => {
+                VIO_OTHER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -566,11 +617,8 @@ impl ObjectStore for MonitoredObjectStore {
                 }
             }
             if !file_payload {
-                result.payload = instrument_payload(
-                    result.payload,
-                    self.kind,
-                    is_segment_path(location),
-                );
+                result.payload =
+                    instrument_payload(result.payload, self.kind, read_class(location));
             }
             result
         })
@@ -897,7 +945,7 @@ impl ObjectStore for SchemaInferenceStore {
 fn instrument_payload(
     payload: GetResultPayload,
     store: &'static str,
-    is_segment: bool,
+    class: ReadClass,
 ) -> GetResultPayload {
     match payload {
         GetResultPayload::Stream(stream) => {
@@ -905,7 +953,7 @@ fn instrument_payload(
                 .map(move |chunk| {
                     if let Ok(bytes) = &chunk {
                         record_bytes(store, "get", bytes.len() as u64);
-                        account_get_bytes_kind(is_segment, bytes.len() as u64);
+                        account_get_bytes_kind(class, bytes.len() as u64);
                     }
                     chunk
                 })
@@ -1531,8 +1579,10 @@ mod vector_io_accounting_tests {
             deletes: 0,
             segment_gets: 1,
             other_gets: 1,
+            data_gets: 2,
             segment_bytes: 900,
             other_bytes: 100,
+            data_bytes: 1_024,
             get_bytes: 1_000,
             put_bytes: 2_000,
         };
@@ -1545,8 +1595,10 @@ mod vector_io_accounting_tests {
             deletes: 7,
             segment_gets: 4,
             other_gets: 1,
+            data_gets: 3,
             segment_bytes: 4_400,
             other_bytes: 100,
+            data_bytes: 2_048,
             get_bytes: 4_500,
             put_bytes: 5_000,
         };
@@ -1559,6 +1611,8 @@ mod vector_io_accounting_tests {
         assert_eq!(delta.deletes, 7);
         assert_eq!(delta.segment_gets, 3);
         assert_eq!(delta.other_gets, 0);
+        assert_eq!(delta.data_gets, 1);
+        assert_eq!(delta.data_bytes, 1_024);
         assert_eq!(delta.segment_bytes, 3_500);
         assert_eq!(delta.other_bytes, 0);
         assert_eq!(delta.get_bytes, 3_500);
@@ -1578,6 +1632,23 @@ mod vector_io_accounting_tests {
     }
 
     #[test]
+    fn read_class_splits_segments_data_and_other() {
+        use super::{ReadClass, read_class};
+        assert_eq!(
+            read_class(&object_store::path::Path::from("a.cluster_0001_0002_x.seg")),
+            ReadClass::Seg
+        );
+        assert_eq!(
+            read_class(&object_store::path::Path::from("a/part-000.vortex")),
+            ReadClass::Data
+        );
+        assert_eq!(
+            read_class(&object_store::path::Path::from("a/commit.json")),
+            ReadClass::Other
+        );
+    }
+
+    #[test]
     fn json_render_has_every_field() {
         let snapshot = VectorIoSnapshot {
             gets: 1,
@@ -1588,8 +1659,10 @@ mod vector_io_accounting_tests {
             deletes: 6,
             segment_gets: 9,
             other_gets: 10,
+            data_gets: 13,
             segment_bytes: 11,
             other_bytes: 12,
+            data_bytes: 14,
             get_bytes: 7,
             put_bytes: 8,
         };
@@ -1606,6 +1679,8 @@ mod vector_io_accounting_tests {
             "\"other_gets\":10",
             "\"segment_bytes\":11",
             "\"other_bytes\":12",
+            "\"data_bytes\":14",
+            "\"data_gets\":13",
             "\"put_bytes\":8",
         ] {
             assert!(rendered.contains(key), "missing {key} in {rendered}");
