@@ -1585,6 +1585,25 @@ fn shard_coverage_names<'a>(
     }
 }
 
+/// Candidate-only eligibility for the index-key fast path.
+///
+/// That path returns the decoded index keys and never reads a data-file
+/// payload, so a durable mutation chain does not invalidate it: the loaded
+/// shard already applies every mask, and a masked key can never become a
+/// candidate.  Only the coverage proof has to hold (no active file outside the
+/// commit, no indexed file that is no longer active) and CDC tombstones must
+/// not exist.
+pub(crate) fn can_skip_candidate_verification(
+    cdc_column: &str,
+    active_files: &[String],
+    covered_files: &[&str],
+) -> bool {
+    cdc_column.is_empty()
+        && !covered_files.is_empty()
+        && covered_files_are_active(active_files, covered_files)
+        && lakesoul_common::index::pending_files(active_files, covered_files).is_empty()
+}
+
 pub(crate) fn can_skip_verification(
     cdc_column: &str,
     mutation_head_absent: bool,
@@ -1621,10 +1640,39 @@ fn decode_ids_refs(codec: &KeyCodec, keys: &[&IndexKey]) -> DFResult<Vec<i64>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        bucket_files_by_identity, bucket_files_by_prefix, can_skip_verification,
-        candidate_files_covered,
+        bucket_files_by_identity, bucket_files_by_prefix,
+        can_skip_candidate_verification, can_skip_verification, candidate_files_covered,
     };
     use lakesoul_io::vector::search::VectorShardIdentity;
+
+    #[test]
+    fn candidate_only_verification_ignores_mutation_chains_but_requires_coverage() {
+        let active = vec![
+            "file:///tmp/table/p/bucket=0/part-a_0.vortex".to_string(),
+            "file:///tmp/table/p/bucket=0/part-b_0.vortex".to_string(),
+        ];
+        // A delta commit records a mutation chain for every upserted key; the
+        // index-key fast path still applies those masks inside the loaded
+        // shard, so only the file coverage has to hold.
+        let covered = [
+            "file:///tmp/table/p/bucket=0/part-a_0.vortex",
+            "file:///tmp/table/p/bucket=0/part-b_0.vortex",
+        ];
+        assert!(can_skip_candidate_verification("", &active, &covered));
+        // A CDC change column keeps the row payload semantics unproven.
+        assert!(!can_skip_candidate_verification("op", &active, &covered));
+        // An active file outside the commit must fall back to the reader.
+        let uncovered = ["file:///tmp/table/p/bucket=0/part-a_0.vortex"];
+        assert!(!can_skip_candidate_verification("", &active, &uncovered));
+        // An indexed file that is no longer active must fall back as well.
+        let stale = [
+            "file:///tmp/table/p/bucket=0/part-a_0.vortex",
+            "file:///tmp/table/p/bucket=0/part-z_0.vortex",
+        ];
+        assert!(!can_skip_candidate_verification("", &active, &stale));
+        // Empty coverage keeps meaning unknown and never skips verification.
+        assert!(!can_skip_candidate_verification("", &active, &[]));
+    }
 
     #[test]
     fn fallback_buckets_remain_separate_across_partitions() {

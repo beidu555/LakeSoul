@@ -1425,6 +1425,7 @@ impl LakeSoulVectorSearchExec {
         snapshot: &CachedSnapshot,
         expected_prefixes: &[String],
         cdc_free: bool,
+        keys_only: bool,
     ) -> bool {
         if snapshot.shards.len() != expected_prefixes.len() {
             return false;
@@ -1445,13 +1446,21 @@ impl LakeSoulVectorSearchExec {
         snapshot.shards.iter().all(|slot| {
             let covered: Vec<&str> = slot.covered.iter().map(String::as_str).collect();
             if cdc_free {
-                crate::vector_batch::can_skip_verification(
-                    self.cdc_column.as_str(),
-                    slot.view.mutation_head.is_none(),
-                    slot.view.mutation_records,
-                    &slot.files,
-                    &covered,
-                )
+                if keys_only {
+                    crate::vector_batch::can_skip_candidate_verification(
+                        self.cdc_column.as_str(),
+                        &slot.files,
+                        &covered,
+                    )
+                } else {
+                    crate::vector_batch::can_skip_verification(
+                        self.cdc_column.as_str(),
+                        slot.view.mutation_head.is_none(),
+                        slot.view.mutation_records,
+                        &slot.files,
+                        &covered,
+                    )
+                }
             } else {
                 crate::vector_batch::candidate_files_covered(&slot.files, &covered)
             }
@@ -1618,7 +1627,14 @@ impl LakeSoulVectorSearchExec {
         // back below.
         let t_search = std::time::Instant::now();
         let (snapshot, resolve_ms, snapshot_cached) = match self
-            .expected_snapshot(store, &groups, expected_key_kind, true, Some(context))
+            .expected_snapshot(
+                store,
+                &groups,
+                expected_key_kind,
+                true,
+                Some(context),
+                true,
+            )
             .await?
         {
             Some(resolved) => resolved,
@@ -1844,6 +1860,7 @@ impl LakeSoulVectorSearchExec {
         expected_key_kind: u64,
         cdc_free: bool,
         tail_context: Option<&Arc<TaskContext>>,
+        keys_only: bool,
     ) -> DFResult<Option<(Arc<CachedSnapshot>, f64, bool)>> {
         let _snapshot_timer = self.diagnostic_timer(VectorDiagnostic::Snapshot);
         match self
@@ -1853,6 +1870,7 @@ impl LakeSoulVectorSearchExec {
                 expected_key_kind,
                 cdc_free,
                 tail_context,
+                keys_only,
                 false,
             )
             .await
@@ -1868,6 +1886,7 @@ impl LakeSoulVectorSearchExec {
                         expected_key_kind,
                         cdc_free,
                         tail_context,
+                        keys_only,
                         true,
                     )
                     .await
@@ -1891,6 +1910,7 @@ impl LakeSoulVectorSearchExec {
         expected_key_kind: u64,
         cdc_free: bool,
         tail_context: Option<&Arc<TaskContext>>,
+        keys_only: bool,
         force_fresh: bool,
     ) -> DFResult<Option<(Arc<CachedSnapshot>, f64, bool)>> {
         let cache_key = format!(
@@ -1942,7 +1962,7 @@ impl LakeSoulVectorSearchExec {
                 .as_ref()
                 .is_some_and(|guard| guard.ensure_valid().is_ok())
                 && !entry.shards.iter().any(|slot| slot.pending_tail.is_some())
-                && self.snapshot_covered(&entry, &expected_prefixes, cdc_free)
+                && self.snapshot_covered(&entry, &expected_prefixes, cdc_free, keys_only)
             {
                 self.record_diagnostic(VectorDiagnostic::SnapshotHit);
                 return Ok(Some((entry, 0.0, true)));
@@ -2151,13 +2171,21 @@ impl LakeSoulVectorSearchExec {
                         false
                     }
                 } else if cdc_free {
-                    crate::vector_batch::can_skip_verification(
-                        self.cdc_column.as_str(),
-                        view.mutation_head.is_none(),
-                        view.mutation_records,
-                        &group.file_uris,
-                        &covered,
-                    )
+                    if keys_only {
+                        crate::vector_batch::can_skip_candidate_verification(
+                            self.cdc_column.as_str(),
+                            &group.file_uris,
+                            &covered,
+                        )
+                    } else {
+                        crate::vector_batch::can_skip_verification(
+                            self.cdc_column.as_str(),
+                            view.mutation_head.is_none(),
+                            view.mutation_records,
+                            &group.file_uris,
+                            &covered,
+                        )
+                    }
                 } else {
                     crate::vector_batch::candidate_files_covered(
                         &group.file_uris,
@@ -2623,7 +2651,7 @@ impl LakeSoulVectorSearchExec {
             .map(|(index, group)| self.group_files(index, group))
             .collect::<DFResult<Vec<_>>>()?;
         let (snapshot, _, _) = match self
-            .expected_snapshot(store, &groups, expected_key_kind, false, None)
+            .expected_snapshot(store, &groups, expected_key_kind, false, None, false)
             .await?
         {
             Some(resolved) => resolved,
@@ -2822,7 +2850,7 @@ impl LakeSoulVectorSearchExec {
             .collect::<DFResult<Vec<_>>>()?;
         let groups_ms = t_groups.elapsed().as_secs_f64() * 1000.0;
         let (snapshot, resolve_ms, snapshot_cached) = match self
-            .expected_snapshot(store, &groups, expected_key_kind, true, None)
+            .expected_snapshot(store, &groups, expected_key_kind, true, None, false)
             .await?
         {
             Some(resolved) => resolved,
