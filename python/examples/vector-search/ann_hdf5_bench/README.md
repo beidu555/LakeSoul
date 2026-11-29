@@ -177,3 +177,49 @@ Notes:
   that the fast path serves both index shapes; recall at the tested `nprobe`
   values depends on the dataset geometry (DeepImage-96 0.94-0.95, GloVe-200
   0.73-0.80) rather than on the maintenance path.
+
+## Full-scale runs (upsert + compaction cost)
+
+The table above uses the default small config (50k sampled base, 2,000-row
+commits, 200 queries) so a full sweep stays fast. The same script records a
+full-size run; `results/scale/` holds the three results below, which use the
+complete GloVe (1,183,514) and GIST (1,000,000) training sets and the first
+1,000,000 rows of DeepImage-96 (10% of its 9,990,000), with 50,000-row commits:
+
+| dataset | base rows | commits | load total | load chunk p50/p95 | load rows/s | upsert total | upsert rows/s | upsert round p50/p95 | compaction (repeat) | search p50 load / upserts / rebuilt | recall load / upserts / rebuilt | index bytes load -> rebuilt | peak RSS |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| deep (96-dim IP) | 1,000,000 / 9,990,000 | 20 x 50000 | 31.2 s | 1442/2128 ms | 32096.0 | 9.3 s | 26770.7 | 1726/2428 ms | 4409 ms (4324) | 3.32 / 3.51 / 3.44 ms | 0.946 / 0.923 / 0.923 | 355 -> 809 MB | 3.8 GB |
+| gist (960-dim L2) | full 1,000,000 | 20 x 50000 | 385.0 s | 15294/33082 ms | 2597.3 | 76.2 s | 3279.3 | 12593/23944 ms | 66416 ms (61341) | 264.22 / 492.23 / 24.09 ms | 0.938 / 0.922 / 0.942 | 2504 -> 5010 MB | 16.5 GB |
+| glove (200-dim IP) | full 1,183,514 | 24 x 50000 | 73.3 s | 2622/4440 ms | 16150.5 | 33.3 s | 15008.7 | 2941/5334 ms | 15080 ms (14860) | 3.98 / 4.83 / 4.78 ms | 0.809 / 0.793 / 0.793 | 799 -> 1910 MB | 7.9 GB |
+
+Notes on the full-size numbers:
+
+- Throughput tracks the dimension: DeepImage-96 32.1k rows/s load and 26.8k
+  rows/s upsert, GloVe-200 16.2k / 15.0k, GIST-960 2.6k / 3.3k. An upsert round
+  (25k overwrites + 25k appends) costs about the same as a load commit.
+- `rebuild_vector_index()` (the compaction call) rewrites a whole generation:
+  DeepImage-96 4.4 s, GloVe-200 15.1 s, GIST-960 66.4 s; calling it again
+  immediately costs the same (4.3 s / 14.9 s / 61.3 s), so it is not incremental
+  - schedule it between ingest bursts, not per commit.
+- The old generations stay on disk after a rebuild: the index directory grows
+  2.0-2.4x (DeepImage 355 -> 809 MB, GloVe 799 -> 1910 MB, GIST 2504 -> 5010 MB)
+  unless the old generation is garbage-collected. Plan a GC pass after
+  compaction for object stores.
+- DeepImage-96 and GloVe-200 keep the same query behaviour as the 50k runs
+  (3-5 ms, recall equal to the rebuilt index). GIST-960 does not: 264 ms after
+  load and 492 ms after the upserts, dropping to 24 ms after compaction. The
+  cause is the L1 index-cache budget, not the index shape: the four 250k-vector
+  960-dim shards need more than the default 512 MiB of loaded memory, so every
+  query reloads them. Re-running the same 1M-row load with
+  `LAKESOUL_VECTOR_MEMORY_BYTES=8GiB` measures 19 ms after load (vs 253 ms) and
+  20 ms after rebuild, with unchanged 0.945 recall. For large high-dimensional
+  indexes set `LAKESOUL_VECTOR_MEMORY_BYTES` (e.g. 8 GiB) or enable the L2 disk
+  cache (`LAKESOUL_CACHE_PATH` / `LAKESOUL_CACHE_SIZE`). Follow-up: the
+  `LAKESOUL_VECTOR_LAZY_INDEX=auto` rule only switches these shards to lazy
+  loading at >=1 GiB of per-shard files or >=2M vectors, so 250k-vector/960-dim
+  shards stay on the eager path and thrash a 512 MiB budget; making that rule
+  budget-aware is the remaining fix.
+- Each JSON now carries the full cost breakdown: `load.chunk_ms`,
+  `upsert.round_ms`, `rebuild.repeat_ms`, `load.index_bytes_after_load`,
+  `rebuild.index_bytes_after_rebuild`, per-phase `latency_ms`, and
+  `process.cpu_user_s` / `cpu_sys_s` / `max_rss_mb`.

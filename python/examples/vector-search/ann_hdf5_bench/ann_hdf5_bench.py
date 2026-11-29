@@ -102,6 +102,21 @@ def make_batch(ids, vectors, vector_type, schema):
     )
 
 
+def directory_size(root):
+    """Total bytes below *root* (0 when it does not exist yet)."""
+    total = 0
+    try:
+        for path in root.rglob("*"):
+            try:
+                if path.is_file():
+                    total += path.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        return 0
+    return total
+
+
 def percentile(values, q):
     if not values:
         return None
@@ -188,12 +203,15 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
         # fallback scans.
         if args.settle_seconds > 0:
             time.sleep(args.settle_seconds)
+        load_index_bytes = directory_size(table_root / "_vector_index")
         result["load"] = {
             "chunks": len(load_ms),
             "total_ms": round(sum(load_ms), 1),
             "p50_ms": round(percentile(load_ms, 50), 1),
             "p95_ms": round(percentile(load_ms, 95), 1),
             "rows_per_s": round(len(base) / (sum(load_ms) / 1000.0), 1),
+            "chunk_ms": [round(ms, 1) for ms in load_ms],
+            "index_bytes_after_load": load_index_bytes,
         }
 
         session = catalog.session(reuse=False)
@@ -227,6 +245,7 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
                 "p95_ms": round(percentile(lat, 95), 2),
                 "qps": round(len(query) / (sum(lat) / 1000.0), 2),
                 "recall_at_10": round(hits / len(query), 3),
+                "latency_ms": [round(ms, 2) for ms in lat],
             }
 
         measure_search("search_after_load")
@@ -258,14 +277,26 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
             "p95_ms": round(percentile(upserts, 95), 1),
             "total_ms": round(sum(upserts), 1),
             "rows_per_s": round(args.rounds * args.batch / (sum(upserts) / 1000.0), 1),
+            "round_ms": [round(ms, 1) for ms in upserts],
         }
         measure_search("search_after_upserts")
 
         t0 = time.perf_counter()
         rebuild = table.rebuild_vector_index()
+        rebuild_ms = (time.perf_counter() - t0) * 1000.0
+        # A second compaction on the already-compacted shards measures the warm
+        # repeat: a large gap means the first call paid for stale segment reads.
+        t0 = time.perf_counter()
+        rebuild_again = table.rebuild_vector_index()
+        rebuild_again_ms = (time.perf_counter() - t0) * 1000.0
         result["rebuild"] = {
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "elapsed_ms": round(rebuild_ms, 1),
+            "repeat_ms": round(rebuild_again_ms, 1),
+            "index_bytes_after_rebuild": directory_size(
+                table_root / "_vector_index"
+            ),
             "summary": rebuild,
+            "repeat_summary": rebuild_again,
         }
         measure_search("search_after_rebuild")
     finally:
@@ -276,6 +307,16 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
             result.setdefault("cleanup_errors", []).append(f"drop_table: {exc}")
         shutil.rmtree(table_root, ignore_errors=True)
         shutil.rmtree(REPO_ROOT / "lakesoul_cache_dir", ignore_errors=True)
+        try:
+            import resource
+            usage = resource.getrusage(resource.RUSAGE_SELF)
+            result["process"] = {
+                "cpu_user_s": round(usage.ru_utime, 2),
+                "cpu_sys_s": round(usage.ru_stime, 2),
+                "max_rss_mb": round(usage.ru_maxrss / 1024.0, 1),
+            }
+        except Exception:  # noqa: BLE001 - timings must never fail a run
+            pass
         result["cleaned"] = True
         out_path = out_dir / f"{tag}.json"
         out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str))
