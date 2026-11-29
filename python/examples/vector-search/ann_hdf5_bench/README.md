@@ -80,16 +80,16 @@ stable part.
 
 | dataset | group | metric | load rows/s | upsert p50 ms | upsert rows/s | search p50 (load) | recall@10 (load) | rebuild ms | search p50 (rebuilt) | recall@10 (rebuilt) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| gist | small (64/8) | L2 | 2912 | 629 | 3143 | 5.4 ms | 0.932 | 1.9 s | 5.5 ms | 0.925 |
-| gist | large (256/16) | L2 | 2103 | 831 | 1693 | 5.9 ms | 0.920 | 3.2 s | 5.8 ms | 0.886 |
-| deep | small | IP | 10775 | 215 | 9140 | 2.6 ms | 0.946 | 0.4 s | 2.8 ms | 0.946 |
-| deep | small | L2 | 10650 | 215 | 9293 | 2.6 ms | 0.942 | 0.4 s | 2.8 ms | 0.941 |
-| deep | large | IP | 6435 | 482 | 4099 | 2.9 ms | 0.949 | 0.7 s | 3.0 ms | 0.928 |
-| deep | large | L2 | 6484 | 546 | 3642 | 2.8 ms | 0.947 | 0.8 s | 2.9 ms | 0.932 |
-| glove | small | IP | 8300 | 261 | 7620 | 3.0 ms | 0.800 | 0.6 s | 3.3 ms | 0.796 |
-| glove | small | L2 | 8091 | 263 | 7683 | 3.0 ms | 0.756 | 0.6 s | 3.3 ms | 0.762 |
-| glove | large | IP | 5467 | 481 | 3692 | 3.4 ms | 0.792 | 1.1 s | 3.4 ms | 0.778 |
-| glove | large | L2 | 5481 | 476 | 3719 | 3.4 ms | 0.732 | 1.0 s | 3.4 ms | 0.728 |
+| gist | small (64/8) | L2 | 2924 | 637 | 2930 | 5.3 ms | 0.932 | 1.8 s | 5.6 ms | 0.925 |
+| gist | large (256/16) | L2 | 2235 | 821 | 1650 | 5.6 ms | 0.920 | 3.3 s | 5.8 ms | 0.880 |
+| deep | small | IP | 10561 | 223 | 8996 | 2.6 ms | 0.946 | 0.4 s | 2.8 ms | 0.946 |
+| deep | small | L2 | 10462 | 214 | 9251 | 2.7 ms | 0.942 | 0.4 s | 2.8 ms | 0.941 |
+| deep | large | IP | 6226 | 466 | 4133 | 2.8 ms | 0.949 | 0.8 s | 2.9 ms | 0.931 |
+| deep | large | L2 | 6432 | 475 | 4104 | 2.8 ms | 0.947 | 0.7 s | 2.9 ms | 0.932 |
+| glove | small | IP | 8169 | 255 | 6964 | 3.0 ms | 0.800 | 0.5 s | 3.2 ms | 0.796 |
+| glove | small | L2 | 8307 | 258 | 7588 | 3.1 ms | 0.756 | 0.6 s | 3.2 ms | 0.762 |
+| glove | large | IP | 5476 | 478 | 3712 | 3.3 ms | 0.792 | 1.2 s | 3.2 ms | 0.783 |
+| glove | large | L2 | 5215 | 504 | 3704 | 3.4 ms | 0.732 | 1.1 s | 3.4 ms | 0.717 |
 
 Notes:
 

@@ -12,35 +12,35 @@
   "create_table_ms": 1.2,
   "load": {
     "chunks": 25,
-    "total_ms": 23775.5,
-    "p50_ms": 852.4,
-    "p95_ms": 1354.4,
-    "rows_per_s": 2103.0
+    "total_ms": 22373.1,
+    "p50_ms": 787.5,
+    "p95_ms": 1302.3,
+    "rows_per_s": 2234.8
   },
   "search_after_load": {
     "queries": 200,
-    "p50_ms": 5.87,
-    "p95_ms": 6.04,
-    "qps": 141.39,
+    "p50_ms": 5.64,
+    "p95_ms": 5.83,
+    "qps": 146.6,
     "recall_at_10": 0.92
   },
   "upsert": {
     "rounds": 5,
     "batch": 2000,
-    "p50_ms": 831.2,
-    "p95_ms": 1934.6,
-    "total_ms": 5906.9,
-    "rows_per_s": 1692.9
+    "p50_ms": 821.3,
+    "p95_ms": 2014.5,
+    "total_ms": 6059.6,
+    "rows_per_s": 1650.3
   },
   "search_after_upserts": {
     "queries": 200,
-    "p50_ms": 5.74,
-    "p95_ms": 5.91,
-    "qps": 148.02,
-    "recall_at_10": 0.886
+    "p50_ms": 5.62,
+    "p95_ms": 6.68,
+    "qps": 148.37,
+    "recall_at_10": 0.88
   },
   "rebuild": {
-    "elapsed_ms": 3175.0,
+    "elapsed_ms": 3264.1,
     "summary": {
       "status": "ok",
       "table_name": "ann_bench_gist_large_l2",
@@ -58,7 +58,7 @@
               "status": "ok",
               "shards_total": 4,
               "shards_succeeded": 4,
-              "table_path": "/tmp/lakesoul-ann-bench/gist-large-L2-1795918804",
+              "table_path": "/tmp/lakesoul-ann-bench/gist-large-L2-1795919962",
               "partition_desc": "-5",
               "vector_column": "vec"
             }
@@ -70,10 +70,10 @@
   },
   "search_after_rebuild": {
     "queries": 200,
-    "p50_ms": 5.75,
-    "p95_ms": 6.04,
-    "qps": 172.81,
-    "recall_at_10": 0.886
+    "p50_ms": 5.77,
+    "p95_ms": 5.89,
+    "qps": 173.35,
+    "recall_at_10": 0.88
   },
   "cleaned": true
 }
