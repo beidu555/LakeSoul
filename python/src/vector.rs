@@ -864,6 +864,96 @@ fn gc_dropped_vector_index_objects(
     Ok(dict.into_any().unbind())
 }
 
+/// Reclaim superseded generations of one vector-index shard.
+///
+/// A rebuild publishes a complete new generation and leaves the previous one
+/// in the object store (plus the generations left behind by earlier automatic
+/// rebuilds). This call drops the generations that are no longer referenced by
+/// the current commit, deletes the objects they owned, and keeps at least
+/// *keep_generations* generations plus current pins/leases. *grace_seconds*
+/// protects readers that resolved an older commit but have not pinned it yet.
+///
+/// Args:
+///     store_config: object-store configuration (same as
+///         `build_shard_vector_index`; `type` + `fs.s3a.*` keys).
+///     file_paths: active data files of one (partition, bucket) shard; the
+///         index prefix is derived from them.
+///     vector_column: name of the vector column.
+///     grace_seconds: protection period for readers (default 0; a maintenance
+///         job should pass at least a few minutes).
+///     keep_generations: number of recent generations to retain (default 1).
+///
+/// Returns:
+///     Dict with `index_prefix`, `commits_deleted`, `objects_deleted`,
+///     `bytes_deleted` and `orphan_shards_deleted`.
+#[cfg(feature = "ci-unify")]
+#[pyfunction]
+#[pyo3(signature = (
+    store_config,
+    file_paths,
+    vector_column,
+    grace_seconds = 0.0,
+    keep_generations = 1,
+))]
+fn gc_shard_vector_index(
+    py: Python<'_>,
+    store_config: HashMap<String, String>,
+    file_paths: Vec<String>,
+    vector_column: String,
+    grace_seconds: f64,
+    keep_generations: usize,
+) -> PyResult<Py<PyAny>> {
+    use pyo3::types::PyDict;
+
+    if file_paths.is_empty() {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "gc_shard_vector_index requires at least one active data file",
+        ));
+    }
+    if !grace_seconds.is_finite() || grace_seconds < 0.0 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "grace_seconds must be a finite non-negative number",
+        ));
+    }
+    let store = create_object_store(&store_config)?;
+    let index_prefix = shard_index_prefix(&file_paths, IndexKind::Vector, &vector_column);
+    let dict_prefix = index_prefix.clone();
+    let runtime = Runtime::new().map_err(|error| {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+            "failed to create tokio runtime: {error}"
+        ))
+    })?;
+    let report = runtime.block_on(async move {
+        let client = MetaDataClient::from_env().await.map_err(|error| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "vector index GC requires metadata access: {error}"
+            ))
+        })?;
+        let catalog = client.vector_index_catalog();
+        lakesoul_datafusion::vector_gc_engine::gc_shard_now(
+            &store,
+            &catalog,
+            &index_prefix,
+            std::time::Duration::from_secs_f64(grace_seconds),
+            keep_generations,
+            &|name: &str| name.starts_with("cluster_") && name.ends_with(".seg"),
+        )
+        .await
+        .map_err(|error| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "vector index GC failed: {error}"
+            ))
+        })
+    })?;
+    let dict = PyDict::new(py);
+    dict.set_item("index_prefix", dict_prefix)?;
+    dict.set_item("commits_deleted", report.commits_deleted)?;
+    dict.set_item("objects_deleted", report.objects_deleted)?;
+    dict.set_item("bytes_deleted", report.bytes_deleted)?;
+    dict.set_item("orphan_shards_deleted", report.orphan_shards_deleted)?;
+    Ok(dict.into_any().unbind())
+}
+
 #[cfg(feature = "ci-unify")]
 fn fill_drop_gc_report(
     py: Python<'_>,
@@ -920,6 +1010,8 @@ pub fn init(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         gc_dropped_vector_index_objects,
         &submodule
     )?)?;
+    #[cfg(feature = "ci-unify")]
+    submodule.add_function(wrap_pyfunction!(gc_shard_vector_index, &submodule)?)?;
     m.add_submodule(&submodule)?;
     let full_name = format!("{}.vector", m.name()?);
     crate::install_module(&full_name, &submodule)?;

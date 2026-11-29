@@ -219,11 +219,17 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
         table_root.mkdir(parents=True, exist_ok=True)
 
         started = time.perf_counter()
+        properties = (
+            {"vector_index_maintenance": "deferred"}
+            if args.deferred_maintenance
+            else None
+        )
         table = catalog.create_table(
             table_name,
             path=str(table_root),
             schema=schema,
             primary_keys=["id"],
+            properties=properties,
             vector_index=[
                 {
                     "column": "vec",
@@ -248,6 +254,13 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
         # commit; give it time to catch up so this measurement reflects the
         # maintained index instead of the first commit's index plus exact
         # fallback scans.
+        deferred_maintenance_ms = None
+        if args.deferred_maintenance:
+            started = time.perf_counter()
+            table.rebuild_vector_index()
+            deferred_maintenance_ms = round(
+                (time.perf_counter() - started) * 1000.0, 1
+            )
         if args.settle_seconds > 0:
             time.sleep(args.settle_seconds)
         load_index_bytes = directory_size(table_root / "_vector_index")
@@ -259,6 +272,7 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
             "rows_per_s": round(len(base) / (sum(load_ms) / 1000.0), 1),
             "chunk_ms": [round(ms, 1) for ms in load_ms],
             "index_bytes_after_load": load_index_bytes,
+            "deferred_maintenance_ms": deferred_maintenance_ms,
         }
 
         session = catalog.session(reuse=False)
@@ -347,9 +361,25 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
         t0 = time.perf_counter()
         rebuild_again = table.rebuild_vector_index()
         rebuild_again_ms = (time.perf_counter() - t0) * 1000.0
+        gc_elapsed_ms = None
+        gc_report = None
+        gc_bytes_before = directory_size(table_root / "_vector_index")
+        try:
+            gc_started = time.perf_counter()
+            gc_report = table.gc_vector_index_objects(
+                grace_seconds=0.0, keep_generations=1
+            )
+            gc_elapsed_ms = round((time.perf_counter() - gc_started) * 1000.0, 1)
+        except (AttributeError, TypeError):
+            # Older wheels do not expose the index-generation GC yet.
+            gc_report = None
         result["rebuild"] = {
             "elapsed_ms": round(rebuild_ms, 1),
             "repeat_ms": round(rebuild_again_ms, 1),
+            "gc_elapsed_ms": gc_elapsed_ms,
+            "gc_report": gc_report,
+            "index_bytes_before_gc": gc_bytes_before,
+            "index_bytes_after_gc": directory_size(table_root / "_vector_index"),
             "index_bytes_after_rebuild": directory_size(
                 table_root / "_vector_index"
             ),
@@ -457,6 +487,13 @@ def main(argv=None):
         type=float,
         default=5.0,
         help="wait for the asynchronous automatic index maintenance after the load",
+    )
+    parser.add_argument(
+        "--deferred-maintenance",
+        action="store_true",
+        help="write with vector_index_maintenance=deferred and run one "
+        "explicit maintenance pass after the load (measures the schedule-"
+        "maintenance-outside-the-write-path cost instead of per-commit upkeep)",
     )
     parser.add_argument("--out-dir", default=str(RESULT_DIR))
     args = parser.parse_args(argv)
