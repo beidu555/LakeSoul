@@ -1,56 +1,56 @@
 {
-  "dataset": "glove",
-  "group": "small",
-  "nlist": 64,
-  "nprobe": 8,
+  "dataset": "deep",
+  "group": "large",
+  "nlist": 256,
+  "nprobe": 16,
   "base_size": 50000,
   "batch": 2000,
   "rounds": 5,
-  "dim": 200,
-  "metric": "L2",
+  "dim": 96,
+  "metric": "IP",
   "filesystem": "local",
-  "create_table_ms": 1.6,
+  "create_table_ms": 1.2,
   "load": {
     "chunks": 25,
-    "total_ms": 6179.5,
-    "p50_ms": 230.5,
-    "p95_ms": 341.5,
-    "rows_per_s": 8091.2
+    "total_ms": 8030.8,
+    "p50_ms": 325.2,
+    "p95_ms": 417.0,
+    "rows_per_s": 6226.1
   },
   "search_after_load": {
     "queries": 200,
-    "p50_ms": 3.04,
-    "p95_ms": 3.17,
-    "qps": 286.21,
-    "recall_at_10": 0.756
+    "p50_ms": 2.84,
+    "p95_ms": 2.95,
+    "qps": 262.3,
+    "recall_at_10": 0.949
   },
   "upsert": {
     "rounds": 5,
     "batch": 2000,
-    "p50_ms": 262.5,
-    "p95_ms": 271.0,
-    "total_ms": 1301.6,
-    "rows_per_s": 7682.9
+    "p50_ms": 465.9,
+    "p95_ms": 547.5,
+    "total_ms": 2419.4,
+    "rows_per_s": 4133.3
   },
   "search_after_upserts": {
     "queries": 200,
-    "p50_ms": 3.21,
-    "p95_ms": 3.5,
-    "qps": 259.38,
-    "recall_at_10": 0.762
+    "p50_ms": 2.92,
+    "p95_ms": 3.12,
+    "qps": 243.79,
+    "recall_at_10": 0.931
   },
   "rebuild": {
-    "elapsed_ms": 646.9,
+    "elapsed_ms": 789.2,
     "summary": {
       "status": "ok",
-      "table_name": "ann_bench_glove_small_l2",
+      "table_name": "ann_bench_deep_large_ip",
       "columns": [
         "vec"
       ],
       "results": [
         {
           "status": "ok",
-          "table_name": "ann_bench_glove_small_l2",
+          "table_name": "ann_bench_deep_large_ip",
           "partitions_total": 1,
           "partitions_processed": 1,
           "details": [
@@ -58,7 +58,7 @@
               "status": "ok",
               "shards_total": 4,
               "shards_succeeded": 4,
-              "table_path": "/tmp/lakesoul-ann-bench/glove-small-L2-1795918428",
+              "table_path": "/tmp/lakesoul-ann-bench/deep-large-IP-1795919725",
               "partition_desc": "-5",
               "vector_column": "vec"
             }
@@ -70,10 +70,10 @@
   },
   "search_after_rebuild": {
     "queries": 200,
-    "p50_ms": 3.29,
-    "p95_ms": 5.01,
-    "qps": 283.42,
-    "recall_at_10": 0.762
+    "p50_ms": 2.86,
+    "p95_ms": 3.03,
+    "qps": 345.62,
+    "recall_at_10": 0.931
   },
   "cleaned": true
 }

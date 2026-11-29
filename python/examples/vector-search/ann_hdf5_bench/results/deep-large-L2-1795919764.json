@@ -1,56 +1,56 @@
 {
-  "dataset": "gist",
-  "group": "small",
-  "nlist": 64,
-  "nprobe": 8,
+  "dataset": "deep",
+  "group": "large",
+  "nlist": 256,
+  "nprobe": 16,
   "base_size": 50000,
   "batch": 2000,
   "rounds": 5,
-  "dim": 960,
+  "dim": 96,
   "metric": "L2",
   "filesystem": "local",
-  "create_table_ms": 2.3,
+  "create_table_ms": 1.1,
   "load": {
     "chunks": 25,
-    "total_ms": 76387.7,
-    "p50_ms": 2998.8,
-    "p95_ms": 3425.3,
-    "rows_per_s": 654.6
+    "total_ms": 7773.2,
+    "p50_ms": 313.1,
+    "p95_ms": 408.3,
+    "rows_per_s": 6432.4
   },
   "search_after_load": {
     "queries": 200,
-    "p50_ms": 197.81,
-    "p95_ms": 213.07,
-    "qps": 4.85,
-    "recall_at_10": 0.952
+    "p50_ms": 2.8,
+    "p95_ms": 2.95,
+    "qps": 267.28,
+    "recall_at_10": 0.947
   },
   "upsert": {
     "rounds": 5,
     "batch": 2000,
-    "p50_ms": 3167.7,
-    "p95_ms": 3215.8,
-    "total_ms": 15851.8,
-    "rows_per_s": 630.8
+    "p50_ms": 475.3,
+    "p95_ms": 544.4,
+    "total_ms": 2436.8,
+    "rows_per_s": 4103.7
   },
   "search_after_upserts": {
     "queries": 200,
-    "p50_ms": 215.87,
-    "p95_ms": 229.94,
-    "qps": 4.57,
-    "recall_at_10": 0.942
+    "p50_ms": 2.85,
+    "p95_ms": 3.54,
+    "qps": 246.94,
+    "recall_at_10": 0.932
   },
   "rebuild": {
-    "elapsed_ms": 9537.0,
+    "elapsed_ms": 734.7,
     "summary": {
       "status": "ok",
-      "table_name": "ann_bench_gist_small",
+      "table_name": "ann_bench_deep_large_l2",
       "columns": [
         "vec"
       ],
       "results": [
         {
           "status": "ok",
-          "table_name": "ann_bench_gist_small",
+          "table_name": "ann_bench_deep_large_l2",
           "partitions_total": 1,
           "partitions_processed": 1,
           "details": [
@@ -58,7 +58,7 @@
               "status": "ok",
               "shards_total": 4,
               "shards_succeeded": 4,
-              "table_path": "/tmp/lakesoul-ann-bench/gist-small-1795878200",
+              "table_path": "/tmp/lakesoul-ann-bench/deep-large-L2-1795919764",
               "partition_desc": "-5",
               "vector_column": "vec"
             }
@@ -70,10 +70,10 @@
   },
   "search_after_rebuild": {
     "queries": 200,
-    "p50_ms": 18.88,
-    "p95_ms": 21.9,
-    "qps": 49.4,
-    "recall_at_10": 0.915
+    "p50_ms": 2.94,
+    "p95_ms": 3.25,
+    "qps": 336.26,
+    "recall_at_10": 0.932
   },
   "cleaned": true
 }
