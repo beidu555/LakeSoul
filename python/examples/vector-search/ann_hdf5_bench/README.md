@@ -295,43 +295,51 @@ The two new runs in `results/bulk-maintenance/` exercise the first two.
   after the load, and every run now records `rebuild.gc_elapsed_ms`,
   `index_bytes_before_gc`/`index_bytes_after_gc` and the GC report.
 
-## Verification and known pre-existing defects
+## Verification
 
 `verify_maintenance.py` (in this directory) is the functional check for the two
-maintenance APIs: it runs 25 assertions covering generation reclamation
-(GC), idempotency, `keep_generations`, searches concurrent with GC, partitioned
-and multi-column tables, and the deferred write/maintenance workflow.
+maintenance APIs: it runs 27 assertions covering generation reclamation (GC),
+idempotency, `keep_generations`, searches concurrent with GC, partitioned and
+multi-column tables, the deferred write/maintenance workflow, and the two
+index-rerank regression checks below.
 `results/` and `results/scale/` are produced by the benchmark, not by it.
 
 ```
 PYTHONPATH=python/src python python/examples/vector-search/ann_hdf5_bench/verify_maintenance.py
-# 25 PASS, 0 FAIL, 2 KNOWN
+# 27 PASS, 0 FAIL
 ```
 
-The same verification also ran the repository's own suites on the merged tree:
-`lakesoul-vector --lib` 129 passed / 2 ignored, `lakesoul-io --lib` 271 passed /
-1 ignored, the datafusion `vector_batch` / index-only ordering / mutation-fast-
-path tests, `cargo fmt --all --check`, and (against a metadata store whose
+The same verification ran the repository's own suites on this tree:
+`lakesoul-vector --lib` 129 passed / 2 ignored, `lakesoul-io --lib` 272 passed /
+1 ignored, the datafusion `vector_batch` (9), index-only ordering (2),
+`sql_vector_search_range_partitioned_table` and mutation-fast-path (1) tests,
+`cargo fmt --all --check`, and (against a metadata store whose
 `LAKESOUL_PG_USERNAME`/`LAKESOUL_PG_PASSWORD` match the native client) the Python
 `test_vector_index_validation.py` (15 passed), `test_native_session.py`
 (14 passed, 1 skipped), `test_shard_partition_regression.py` (2 passed) and
 `test_daft_write_autobuild.py` (1 passed).
 
-Two **pre-existing** defects were found while verifying (they reproduce with the
-index-only fast path disabled and are unrelated to incremental maintenance or to
-the GC/deferred features above):
+Two defects found by that verification are **fixed**:
 
-1. **Partitioned tables with `rerank='index'` return wrong rows.** The index
-   rerank path for a partitioned table returns arbitrary small row ids instead
-   of the true neighbours; `rerank='exact'` is correct (recall 1.0 in the
-   check). Until this is fixed, use `rerank='exact'` for partitioned tables or
-   query them without `partition_by`. (The datafusion suite already carried
-   `sql_vector_search_range_partitioned_table` as a known failing test.)
-2. **Index-rerank search before the first maintenance pass is meaningless.**
-   With `vector_index_maintenance=deferred` and no index built yet (or after the
-   index is dropped), `rerank='index'` returns arbitrary rows instead of failing
-   or falling back; `rerank='exact'` is correct. Run the maintenance pass before
-   serving queries, or use exact rerank for the first reads.
+1. **Partitioned tables with `rerank='index'` returned wrong rows.** Builders
+   that derive a shard prefix from its data files place a partitioned table's
+   index inside the partition directory
+   (`<root>/<partition>/_vector_index/<column>/-5/<bucket>`), while the catalog
+   canonical layout keeps the partition under the index root
+   (`<root>/_vector_index/<column>/<partition>/<bucket>`). The scan resolved only
+   the canonical layout, fell back to a regular scan, but the optimizer had
+   already removed the distance sort, so the `LIMIT` kept arbitrary rows. The
+   reader now resolves both layouts (new
+   `legacy_partition_index_prefix` + `VectorShardIdentity::legacy_prefix_for_column`;
+   `GroupFiles`, the provider shard check and `matching_shard` accept either),
+   and the partitioned rerank recalls the true neighbours again (0.83 at
+   `nprobe=nlist` on the small-dimension verification table, exact 1.0).
+2. **Index-rerank search without a usable index returned arbitrary rows.** With
+   `vector_index_maintenance=deferred` and no maintenance pass yet (or after the
+   index is dropped), the same removed sort left an unordered scan. The scan now
+   fails loudly with "vector index is unavailable for column ...; run vector
+   index maintenance (rebuild_vector_index) first or use rerank='exact'" instead
+   of returning wrong rows. `rerank='exact'` still works without any index.
 
 The benchmark's GC phase is best-effort: when a concurrent reader pin makes the
 sweep defer, the run records `rebuild.gc_error` instead of failing and keeps the

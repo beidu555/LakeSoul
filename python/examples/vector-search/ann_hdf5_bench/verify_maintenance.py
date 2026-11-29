@@ -9,9 +9,10 @@ Run it against a local metadata store::
 
     PYTHONPATH=python/src python verify_maintenance.py
 
-It prints ``PASS``/``FAIL``/``KNOWN`` per check and exits non-zero on failure.
-``KNOWN`` lines document two pre-existing defects (partitioned index-rerank
-search and index-rerank search on a table without any index yet).
+It prints ``PASS``/``FAIL`` per check and exits non-zero on failure. The
+regressions it guards: the partitioned-table index layout (canonical and
+file-derived) and a missing index failing loudly instead of returning
+unordered rows.
 """
 
 """Functional verification of the vector GC API and deferred maintenance."""
@@ -221,8 +222,8 @@ truth_part = brute_ip(base, queries)  # truth over all rows (IP ranking is globa
 rec_exact, _ = recall(t, queries, truth_part, "vec", nl, rerank="exact")
 check("C3 partitioned exact-rerank search is correct after gc", rec_exact > 0.99, f"{rec_exact:.3f}")
 rec_index, _ = recall(t, queries, truth_part, "vec", nl)
-print("KNOWN partitioned index-rerank recall (pre-existing defect, "
-      f"reproduced with LAKESOUL_VECTOR_INDEX_ONLY=0): {rec_index:.3f}", flush=True)
+check("C4 partitioned index-rerank search is correct after gc", rec_index > 0.7,
+      f"recall {rec_index:.3f} (dimension-{dim} quantization; exact {rec_exact:.3f})")
 check("C4 partitioned rows intact", t.scan().to_arrow_table().num_rows == rows)
 drop(name); shutil.rmtree(root, ignore_errors=True)
 
@@ -287,9 +288,14 @@ rec_pre_exact, _ = recall(t, queries, truth, "vec", 8, rerank="exact")
 check("E2 pre-maintenance exact rerank is correct without an index", rec_pre_exact > 0.99, f"{rec_pre_exact:.3f}")
 try:
     rec_pre, _ = recall(t, queries, truth, "vec", 8)
-    print(f"KNOWN pre-maintenance index-rerank recall (no index yet): {rec_pre:.3f}", flush=True)
-except Exception as e:  # noqa: BLE001
-    print("KNOWN pre-maintenance index-rerank raises:", repr(e), flush=True)
+    check("E2 pre-maintenance index-rerank fails loudly instead of returning garbage", False,
+          f"returned rows with recall {rec_pre:.3f}")
+except Exception as error:  # noqa: BLE001 - the failure is the expected behaviour
+    check(
+        "E2 pre-maintenance index-rerank fails loudly instead of returning garbage",
+        "maintenance" in str(error).lower() or "rerank='exact'" in str(error),
+        str(error)[:160],
+    )
 t0 = time.perf_counter(); t.rebuild_vector_index(); maintenance_ms = (time.perf_counter() - t0) * 1000
 rec_post, _ = recall(t, queries, truth, "vec", nl)
 check("E3 maintenance builds a working index", rec_post > 0.9, f"{rec_post:.3f} in {maintenance_ms:.0f} ms")
