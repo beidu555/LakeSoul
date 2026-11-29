@@ -582,6 +582,244 @@ check("I2 partitioned 20k nprobe=8 index close to exact", rec_exact_8 - rec_idx_
 check("I3 partitioned 20k rows intact", t.scan().to_arrow_table().num_rows == rows)
 drop(name); shutil.rmtree(root, ignore_errors=True)
 
+# ---------------- J. multi-column fusion ordering ----------------
+def fusion_setup(name, partitioned, dim=24, n=3000, nlist=16):
+    root = Path("/tmp") / name
+    drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+    local = np.random.default_rng(23)
+    local_v1 = unit(n, dim)  # independent columns on purpose
+    local_v2 = np.asarray(local.normal(size=(n, dim)), dtype=np.float32)
+    local_v2 /= np.maximum(np.linalg.norm(local_v2, axis=1, keepdims=True), 1e-12)
+    if partitioned:
+        schema = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("grp", pa.string(), nullable=False),
+                            pa.field("v1", pa.list_(pa.field("item", pa.float32()), dim), nullable=False),
+                            pa.field("v2", pa.list_(pa.field("item", pa.float32()), dim), nullable=False)])
+        table = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"], partition_by=["grp"],
+                                 vector_index=[{"column":"v1","dim":dim,"nlist":nlist,"total_bits":7,"metric":"IP"},
+                                               {"column":"v2","dim":dim,"nlist":nlist,"total_bits":7,"metric":"IP"}])
+        for start in range(0, n, 1500):
+            ids = list(range(start, min(start + 1500, n)))
+            table.write_arrow(pa.record_batch(
+                [pa.array(ids), pa.array([f"p{i % 2}" for i in ids]),
+                 pa.array(local_v1[ids].tolist(), type=schema.field("v1").type),
+                 pa.array(local_v2[ids].tolist(), type=schema.field("v2").type)], schema=schema))
+    else:
+        schema = pa.schema([pa.field("id", pa.int64(), nullable=False),
+                            pa.field("v1", pa.list_(pa.field("item", pa.float32()), dim), nullable=False),
+                            pa.field("v2", pa.list_(pa.field("item", pa.float32()), dim), nullable=False)])
+        table = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                                 vector_index=[{"column":"v1","dim":dim,"nlist":nlist,"total_bits":7,"metric":"IP"},
+                                               {"column":"v2","dim":dim,"nlist":nlist,"total_bits":7,"metric":"IP"}])
+        table.write_arrow(pa.record_batch(
+            [pa.array(list(range(n))), pa.array(local_v1.tolist(), type=schema.field("v1").type),
+             pa.array(local_v2.tolist(), type=schema.field("v2").type)], schema=schema))
+    time.sleep(6)
+    table.rebuild_vector_index()
+    return table, root, local_v1, local_v2
+
+
+def fusion_run(name, table, local_v1, local_v2, partitioned, queries, weights=(0.6, 0.4)):
+    out = {}
+    for rerank in ("index", "exact"):
+        lens = []
+        hits = 0
+        with cat.session(reuse=False) as session:
+            if rerank == "exact":
+                session.set_vector_search(rerank="exact")
+            for q in queries:
+                qcsv = ", ".join(str(float(x)) for x in q)
+                sql = (f'SELECT id FROM "lakesoul"."default"."{name}" '
+                       f'ORDER BY {weights[0]} * inner_product(v1, ARRAY[{qcsv}]) '
+                       f'+ {weights[1]} * inner_product(v2, ARRAY[{qcsv}]) DESC LIMIT 10')
+                ids = session.sql(sql).column("id").to_pylist()
+                lens.append(len(ids))
+                truth = set(np.argsort(-(weights[0] * (local_v1 @ q) + weights[1] * (local_v2 @ q)))[:10].tolist())
+                hits += len(set(ids) & truth)
+        out[rerank] = (lens, hits / (10 * len(queries)))
+    return out
+
+
+queries = unit(5, 24)
+name = "verify_fusion_u_" + SUFFIX
+table, root, f_v1, f_v2 = fusion_setup(name, partitioned=False)
+res = fusion_run(name, table, f_v1, f_v2, False, queries)
+check("J1 unpartitioned index fusion fills LIMIT",
+      all(length == 10 for length in res["index"][0]), str(res["index"][0]))
+check("J2 unpartitioned index fusion recall", res["index"][1] > 0.7, f"{res['index'][1]:.3f}")
+check("J3 unpartitioned exact fusion fills LIMIT and recall",
+      all(length == 10 for length in res["exact"][0]) and res["exact"][1] > 0.7,
+      f"{res['exact'][0]} recall {res['exact'][1]:.3f}")
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+name = "verify_fusion_p_" + SUFFIX
+table, root, f_v1, f_v2 = fusion_setup(name, partitioned=True)
+res = fusion_run(name, table, f_v1, f_v2, True, queries)
+check("J4 partitioned index fusion fills LIMIT and recall",
+      all(length == 10 for length in res["index"][0]) and res["index"][1] > 0.6,
+      f"rows {res['index'][0]} recall {res['index'][1]:.3f}")
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# ---------------- K. time travel, CDC, distances and input validation ----------------
+# Pinned (time-travel) reads must stay ordered: the index describes the latest
+# files only, so the pushdown must leave the exact distance sort in place.
+dim, n, nl = 16, 800, 16
+old_vectors = unit(n, dim)
+new_vectors = unit(n, dim)
+kq = unit(1, dim)[0]
+name = "verify_tt_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema = schema_vec([("vec", dim)])
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(batch(list(range(n)), {"vec": old_vectors}, schema))
+time.sleep(4)
+t.rebuild_vector_index()
+snapshot_id = cat.create_snapshot(t)
+t.write_arrow(batch(list(range(n)), {"vec": new_vectors}, schema))
+time.sleep(4)
+t.rebuild_vector_index()
+old_truth = set(np.argsort(-(old_vectors @ kq))[:10].tolist())
+new_truth = set(np.argsort(-(new_vectors @ kq))[:10].tolist())
+latest_ids = set(ids_for(t, kq, column="vec", top_k=10, rerank="index", nprobe=nl))
+pinned_ids = set(ids_for(t, kq, column="vec", top_k=10, rerank="index", nprobe=nl, snapshot=snapshot_id))
+check("K1 latest index search follows the new files", len(latest_ids & new_truth) >= 8,
+      f"{len(latest_ids & new_truth)}/10")
+check("K2 pinned index search follows the old files in order", len(pinned_ids & old_truth) >= 8,
+      f"{len(pinned_ids & old_truth)}/10")
+check("K3 pinned search does not leak latest neighbours", len(pinned_ids & new_truth) <= 2,
+      f"{len(pinned_ids & new_truth)}/10")
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# CDC delete tombstones must not be served by the index.
+dim, n = 16, 600
+base = unit(n, dim)
+kq = unit(1, dim)[0]
+name = "verify_cdc_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema = pa.schema(
+    [
+        pa.field("id", pa.int64(), nullable=False),
+        pa.field("op", pa.string(), nullable=False),
+        pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), nullable=False),
+    ]
+)
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     properties={"lakesoul_cdc_change_column": "op"},
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(pa.record_batch(
+    [pa.array(list(range(n))), pa.array(["insert"] * n),
+     pa.array(base.tolist(), type=schema.field("vec").type)], schema=schema))
+time.sleep(4)
+t.rebuild_vector_index()
+deleted = list(range(0, 100))
+t.write_arrow(pa.record_batch(
+    [pa.array(deleted), pa.array(["delete"] * len(deleted)),
+     pa.array(base[deleted].tolist(), type=schema.field("vec").type)], schema=schema))
+time.sleep(4)
+t.rebuild_vector_index()
+visible = [i for i in range(n) if i not in set(deleted)]
+visible_truth = set(visible[j] for j in np.argsort(-(base[visible] @ kq))[:10].tolist())
+with cat.session(reuse=False) as session:
+    visible_rows = session.sql(
+        f'SELECT count(*) AS c FROM "lakesoul"."default"."{name}"'
+    ).to_pydict()["c"][0]
+index_ids = set(ids_for(t, kq, column="vec", top_k=20, rerank="index", nprobe=nl))
+exact_ids = set(ids_for(t, kq, column="vec", top_k=20, rerank="exact", nprobe=nl))
+check("K4 CDC merge-on-read hides deleted rows", visible_rows == n - len(deleted), str(visible_rows))
+check("K5 CDC index search drops tombstones", not (index_ids & set(deleted)),
+      str(sorted(index_ids & set(deleted))[:5]))
+check("K6 CDC exact search drops tombstones", not (exact_ids & set(deleted)),
+      str(sorted(exact_ids & set(deleted))[:5]))
+check("K7 CDC index recall against visible rows", len(index_ids & visible_truth) >= 5,
+      f"{len(index_ids & visible_truth)}/10")
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# with_distance: IP reports the inner product (larger is closer), L2 the distance.
+name = "verify_dist_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+dim, n = 16, 1500
+base = unit(n, dim)
+kq = unit(1, dim)[0]
+schema = schema_vec([("vec", dim)])
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(batch(list(range(n)), {"vec": base}, schema))
+time.sleep(4)
+t.rebuild_vector_index()
+with cat.session(reuse=False) as session:
+    result = t.search(kq, column="vec", top_k=10, rerank="exact", nprobe=nl,
+                      with_distance=True, session=session)
+distances = result.column("__lakesoul_vector_distance").to_pylist()
+ids = result.column("id").to_pylist()
+recomputed = [float(base[i] @ kq) for i in ids]
+# IP similarity: bigger first and equal to the stored dot product.
+check("K8 with_distance IP values equal the inner product",
+      max(abs(a - b) for a, b in zip(distances, recomputed)) < 1e-4,
+      f"maxdiff {max(abs(a - b) for a, b in zip(distances, recomputed)):.6f}")
+check("K9 with_distance IP order is descending similarity",
+      all(distances[i] >= distances[i + 1] - 1e-6 for i in range(len(distances) - 1)))
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# Input validation: non-finite vectors and top_k == 0 must be rejected clearly.
+name = "verify_input_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+dim, n = 8, 200
+base = unit(n, dim)
+kq = unit(1, dim)[0]
+schema = schema_vec([("vec", dim)])
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 4, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(batch(list(range(n)), {"vec": base}, schema))
+time.sleep(4)
+t.rebuild_vector_index()
+for label, query_vector in (("K10 NaN query rejected", [float("nan")] * dim),
+                            ("K11 infinite query rejected", [float("inf")] * dim)):
+    try:
+        ids_for(t, query_vector, column="vec", top_k=3, nprobe=4)
+        check(label, False, "no error raised")
+    except ValueError as error:
+        check(label, "finite" in str(error), str(error)[:80])
+try:
+    ids_for(t, kq, column="vec", top_k=0, nprobe=4)
+    check("K12 top_k=0 rejected", False, "no error raised")
+except (ValueError, RuntimeError) as error:
+    check("K12 top_k=0 rejected", True, str(error)[:80])
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# L2 fusion and mixed-metric fallback complete the ordering coverage.
+dim, n = 24, 2000
+v1 = unit(n, dim)
+v2 = unit(n, dim)
+kq = unit(1, dim)[0]
+name = "verify_fusion_l2_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema = pa.schema([pa.field("id", pa.int64(), nullable=False),
+                    pa.field("v1", pa.list_(pa.field("item", pa.float32()), dim), nullable=False),
+                    pa.field("v2", pa.list_(pa.field("item", pa.float32()), dim), nullable=False)])
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "v1", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "L2"},
+                                   {"column": "v2", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "L2"}])
+t.write_arrow(pa.record_batch(
+    [pa.array(list(range(n))), pa.array(v1.tolist(), type=schema.field("v1").type),
+     pa.array(v2.tolist(), type=schema.field("v2").type)], schema=schema))
+time.sleep(6)
+t.rebuild_vector_index()
+qcsv = ", ".join(str(float(x)) for x in kq)
+l2_truth = set(np.argsort(0.6 * np.linalg.norm(v1 - kq, axis=1) + 0.4 * np.linalg.norm(v2 - kq, axis=1))[:10].tolist())
+with cat.session(reuse=False) as session:
+    l2_ids = session.sql(
+        f'SELECT id FROM "lakesoul"."default"."{name}" '
+        f'ORDER BY 0.6 * array_distance(v1, ARRAY[{qcsv}]) + 0.4 * array_distance(v2, ARRAY[{qcsv}]) LIMIT 10'
+    ).column("id").to_pylist()
+check("K13 L2 fusion fills LIMIT", len(l2_ids) == 10, str(len(l2_ids)))
+check("K14 L2 fusion recall", len(set(l2_ids) & l2_truth) >= 6, f"{len(set(l2_ids) & l2_truth)}/10")
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
 if _SESSION is not None:
     _SESSION.close()
 shutil.rmtree("lakesoul_cache_dir", ignore_errors=True)

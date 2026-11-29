@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import logging
 import os
 import re
@@ -1035,6 +1036,8 @@ class LakeSoulTable:
         values = [float(value) for value in query]
         if not values:
             raise ValueError("query must not be empty")
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("query vector must contain only finite numbers")
         expected_dim = config.get("dim")
         if expected_dim is not None and len(values) != int(expected_dim):
             raise ValueError(
@@ -1334,6 +1337,8 @@ class LakeSoulTable:
         if queries is None or len(queries) == 0:
             return BatchSearchResult(ids=[])
         values = [[float(value) for value in query] for query in queries]
+        if any(not math.isfinite(value) for query in values for value in query):
+            raise ValueError("query vectors must contain only finite numbers")
         dimensions = {len(query) for query in values}
         if len(dimensions) > 1:
             raise ValueError(
@@ -2572,7 +2577,10 @@ class LakeSoulScan:
         reader_options = dict(self._reader_options)
         # CDC tables: the native reader drops delete tombstones after the
         # merge-on-read merge, so forward the configured change column.
-        cdc_column = dict(self._table.properties).get("cdc_change_column")
+        properties = dict(self._table.properties)
+        cdc_column = properties.get("lakesoul_cdc_change_column") or properties.get(
+            "cdc_change_column"
+        )
         if cdc_column:
             reader_options.setdefault("cdc_column", str(cdc_column))
         # Blob columns are materialized by the native reader; forward the

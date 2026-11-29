@@ -81,7 +81,15 @@ impl VectorSearchRequest {
     /// for the exact re-rank, which reads the stored vectors of every
     /// candidate.
     pub fn candidates_per_bucket(&self) -> usize {
-        self.top_k.saturating_mul(self.overfetch.max(1)).max(1)
+        // Fusion needs a wide per-column candidate set: the rows with the best
+        // weighted distance are usually ranked a bit lower in each column's
+        // own list, and the union of the per-column lists has to contain them.
+        let overfetch = if self.columns.len() > 1 {
+            self.overfetch.max(10)
+        } else {
+            self.overfetch.max(1)
+        };
+        self.top_k.saturating_mul(overfetch).max(1)
     }
 
     /// True when the request searches a single column.

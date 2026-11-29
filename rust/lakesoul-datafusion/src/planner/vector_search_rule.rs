@@ -138,7 +138,8 @@ impl OptimizerRule for VectorSearchPushdownRule {
                 // block has staged rows for this table, leave the plan alone so
                 // the exact scan answers (it sees them, ordered).
                 if let LogicalPlan::TableScan(scan) = target.as_ref()
-                    && crate::write_mode::table_source_has_staged_writes(&scan.source)
+                    && (crate::write_mode::table_source_has_staged_writes(&scan.source)
+                        || crate::write_mode::table_source_is_pinned_read(&scan.source))
                 {
                     return Ok(Transformed::no(plan));
                 }

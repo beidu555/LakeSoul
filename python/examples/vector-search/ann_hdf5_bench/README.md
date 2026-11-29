@@ -298,33 +298,37 @@ The two new runs in `results/bulk-maintenance/` exercise the first two.
 ## Verification
 
 `verify_maintenance.py` (in this directory) is the functional check for the two
-maintenance APIs and for the vector-search search paths: it runs 54 assertions
+maintenance APIs and for the vector-search search paths: it runs 72 assertions
 covering generation reclamation (GC), idempotency, `keep_generations`, searches
-concurrent with GC, partitioned and multi-column tables, the deferred
-write/maintenance workflow, and search-path regression checks.
+concurrent with GC, partitioned and multi-column tables, multi-column fusion
+ordering, the deferred write/maintenance workflow, time travel, CDC deletes,
+`with_distance` values and input validation.
 `results/` and `results/scale/` are produced by the benchmark, not by it.
 
 ```
 PYTHONPATH=python/src python python/examples/vector-search/ann_hdf5_bench/verify_maintenance.py
-# 54 PASS, 0 FAIL
+# 72 PASS, 0 FAIL
 ```
 
 Groups: A generation GC, B concurrent search during GC, C multi-key partitioned
 GC and search, D multi-column GC, E deferred maintenance, F partitioned layouts
-(`A,B` partitions: rerank, partition filter, upserts, GC, partition-scoped drop
-and rebuild), G dropped index and empty table, H API edges (`nprobe`, `top_k`
-clamping, `with_distance`, filter, `rerank=auto`, catalog reopen), I 20k-row
-four-partition recall. The same verification ran the repository's own suites on
-this tree: `lakesoul-vector --lib` 129 passed / 2 ignored, `lakesoul-io --lib`
-**273 passed** / 1 ignored (new shard-layout unit test), the datafusion
-`vector_batch` (9), index-only ordering (2),
+(`p1,p2` partitions: rerank, partition filter, upserts, GC, partition-scoped
+drop and rebuild), G dropped index and empty table, H API edges (`nprobe`,
+`top_k` clamping, `with_distance`, filter, `rerank=auto`, catalog reopen), I
+20k-row four-partition recall, J multi-column fusion (unpartitioned and
+partitioned, weighted IP sums and L2 distances), K time-travel pins, CDC delete
+tombstones, distance values and input validation. The same verification ran the
+repository's own suites on this tree: `lakesoul-vector --lib` 129 passed / 2
+ignored, `lakesoul-io --lib` 274 passed / 1 ignored (new shard-layout and fused
+candidate-union unit tests), the datafusion `vector_batch` (9), index-only
+ordering (2), multi-column fusion (3), CDC tombstones (1),
 `sql_vector_search_range_partitioned_table` and mutation-fast-path (1) tests,
 and `cargo fmt --all --check`. The Python vector suites pass too
 (`test_vector_index_validation.py` 15, `test_native_session.py` 14 + 1 skipped,
 `test_shard_partition_regression.py` 2, `test_daft_write_autobuild.py` 1,
 `test_vector_auto_build_isolation.py` 9).
 
-Two defects found by that verification are **fixed**:
+Defects found by the verification and fixed:
 
 1. **Partitioned tables with `rerank='index'` returned wrong rows.** Builders
    that derive a shard prefix from its data files place a partitioned table's
@@ -346,6 +350,32 @@ Two defects found by that verification are **fixed**:
    wrong rows. Dropping the index while keeping the declaration falls back to
    **exact distance ordering** instead (correct rows, verified in F10/G1);
    `rerank='exact'` works in both cases.
+3. **Multi-column fusion (weighted `inner_product`/`array_distance` sums) only
+   returned the rows ranked highly by every column.** The reader intersected the
+   per-column candidate lists and the fused distance column only existed for the
+   intersection, so an `ORDER BY 0.6*a + 0.4*b LIMIT 10` over independent columns
+   returned one row (or a handful) instead of ten. Fusion now keeps the **union**
+   of the per-column candidates (10× overfetch per column), reads the searched
+   vector columns into the scan even when the projection does not reference
+   them, and the exec ranks that union exactly by the stored vectors because the
+   optimizer removed the distance sort. Every fusion check now fills `LIMIT`
+   with recall 0.78–0.94; single-column paths and the correlated-column fusion
+   tests are unchanged.
+4. **Pinned (time-travel) index-mode reads were unordered.** A pinned scan never
+   uses the vector index (it describes the latest files) but the pushdown rule
+   had already removed the distance sort, so `search(snapshot=...)` with
+   `rerank='index'` returned arbitrary rows (recall 0.0). The rule now leaves
+   pinned reads alone (`table_source_is_pinned_read`), so the exact distance sort
+   answers: pinned index-mode reads return the old neighbours in order (10/10 in
+   K2) and pinned reads no longer leak latest neighbours.
+5. **CDC deletes were not applied to the Python table-scan path.** The Python
+   catalog looked up the legacy `cdc_change_column` property while the engine
+   writes `lakesoul_cdc_change_column`, so CDC tables did not set the reader's
+   change column. It now reads both spellings; merge-on-read drops the
+   tombstones and neither index nor exact search returns deleted ids (K4–K7).
+6. **Non-finite query vectors produced confusing SQL errors.** `search()` and
+   `search_batch()` now validate that every query value is finite and raise a
+   clear `ValueError` (K10–K12).
 
 ### Partitioned search characteristics
 
@@ -368,11 +398,8 @@ unpartitioned index-only path for the same table. Filtering to one partition
 prunes the other partitions' configs. Batch search, explicit SQL `ORDER BY`
 and `with_distance` return the same ids as `search()` on partitioned tables.
 
-### Known limitation found by the broader run
-
-Multi-column fusion ordering (`ORDER BY inner_product(v1, q) + inner_product(v2, q)
-DESC LIMIT k`) is unreliable: on a 3k-row table it returned 1 row for `k=10`
-(unpartitioned) and 9 rows with 4/10 true nearest neighbours (partitioned),
-while the same index serves single-column queries correctly. This is a
-pre-existing candidate-union/ordering limitation, tracked as a follow-up; use
-single-column searches until it is fixed.
+Multi-column fusion is approximate like single-column index ordering: the true
+fused top-k is built from the union of each column's top `10 × top_k` candidates
+per bucket, so a weighted sum over unrelated columns matches the exact ranking
+on 78–94% of the returned rows in the checks (single-column correlated fusion
+reaches 100% because every column ranks the same rows).

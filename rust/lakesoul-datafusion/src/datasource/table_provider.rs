@@ -639,6 +639,12 @@ impl LakeSoulTableProvider {
     ///
     /// Those files are not published, so anything that replays the published
     /// snapshot - the index shards above all - cannot see them.
+    /// True when this provider reads a pinned (time-travel) snapshot instead
+    /// of the latest table state.
+    pub(crate) fn is_pinned_read(&self) -> bool {
+        self.read_snapshot.is_some()
+    }
+
     pub fn block_has_staged_writes(&self) -> bool {
         self.deferred_commit
             .as_ref()
@@ -2253,13 +2259,30 @@ impl LakeSoulTableProvider {
         // the result is projected back to the requested columns below.
         let projection_indices = self.scan_projection(projection)?;
         let scan_schema = project_schema(&self.scan_schema, projection_indices.as_ref())?;
-        let merged_projection = compute_project_column_indices(
+        let mut merged_projection = compute_project_column_indices(
             self.scan_schema.clone(),
             scan_schema.clone(),
             &self.primary_keys,
             &self.io_config.cdc_column(),
         )
         .unwrap_or_else(|| (0..self.scan_schema.fields().len()).collect());
+        // Weighted fusion over several columns is ranked from the stored
+        // vectors (one column's index distance cannot order the sum and the
+        // optimizer removed the distance sort), so the scan must carry every
+        // searched vector column even when the projection does not reference
+        // them.  Single-column index-only ordering keeps the projection-led
+        // read: there the index distances are the whole ordering.
+        if request.order_by && !request.is_single() {
+            for column in &request.columns {
+                if let Ok(index) = self.scan_schema.index_of(&column.column)
+                    && !merged_projection.contains(&index)
+                {
+                    merged_projection.push(index);
+                }
+            }
+            merged_projection.sort_unstable();
+            merged_projection.dedup();
+        }
         let merged_schema = project_schema(&self.scan_schema, Some(&merged_projection))?;
         let partition_names: std::collections::HashSet<&str> = self
             .table_partition_cols()
