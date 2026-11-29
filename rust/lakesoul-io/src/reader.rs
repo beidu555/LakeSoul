@@ -720,19 +720,12 @@ impl LakeSoulReader {
                     }
                     let keys: Vec<lakesoul_vector::IndexKey> =
                         ordered.keys().cloned().collect();
-                    // Narrow the file scans to these keys exactly as the
-                    // pre-key-generalization code did; the key locator (when
-                    // available) fetches the rows directly instead.
-                    filters = crate::index::candidate::inject_key_candidates(
-                        filters,
-                        io_config.primary_keys_slice(),
-                        &key_codec,
-                        &keys,
-                    )?;
                     // Fusion (several searched columns) needs every column's
                     // candidates: the weighted order can only be computed on
                     // the union, and intersecting would leave only the (often
-                    // tiny) set of rows ranked highly by every column.
+                    // tiny) set of rows ranked highly by every column.  The
+                    // narrowing filter is injected once after the loop for
+                    // exactly that reason.
                     vector_keys = Some(match vector_keys {
                         None => keys,
                         Some(previous) => union_keys(previous, keys),
@@ -780,6 +773,19 @@ impl LakeSoulReader {
                     );
                 }
             }
+        }
+        // Vector requests narrow the scan to the union of their candidates:
+        // for one column this is its candidate set, for several columns it is
+        // the input the fused ordering must rank.  Text candidates were
+        // injected above, so a mixed text+vector scan still intersects both
+        // kinds while fusing only within the vector part.
+        if let Some(keys) = vector_keys.as_ref() {
+            filters = crate::index::candidate::inject_key_candidates(
+                filters,
+                io_config.primary_keys_slice(),
+                &key_codec,
+                keys,
+            )?;
         }
         // Index-only ordering: the reserved column carries the per-request
         // distance (one request) or the weighted fusion over the candidate

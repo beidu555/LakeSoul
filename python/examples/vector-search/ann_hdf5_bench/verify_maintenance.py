@@ -820,6 +820,105 @@ check("K13 L2 fusion fills LIMIT", len(l2_ids) == 10, str(len(l2_ids)))
 check("K14 L2 fusion recall", len(set(l2_ids) & l2_truth) >= 6, f"{len(set(l2_ids) & l2_truth)}/10")
 drop(name); shutil.rmtree(root, ignore_errors=True)
 
+# ---------------- L. batch API, fusion weights and native scan contract ----------------
+dim, n, nl = 16, 1200, 16
+base = unit(n, dim)
+queries = unit(4, dim)
+name = "verify_batch_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema = schema_vec([("vec", dim)])
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": nl, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(batch(list(range(n)), {"vec": base}, schema))
+time.sleep(4)
+t.rebuild_vector_index()
+session = shared_session()
+batch_result = t.search_batch(queries, column="vec", top_k=7, rerank="index", nprobe=nl, session=session)
+singles = [t.search(qq, column="vec", top_k=7, rerank="index", nprobe=nl, session=session).column("id").to_pylist() for qq in queries]
+check("L1 batch index search equals per-query search", batch_result.ids == singles,
+      f"{batch_result.ids[0][:3]} vs {singles[0][:3]}")
+batch_exact = t.search_batch(queries, column="vec", top_k=7, rerank="exact", nprobe=nl, session=session)
+singles_exact = [t.search(qq, column="vec", top_k=7, rerank="exact", nprobe=nl, session=session).column("id").to_pylist() for qq in queries]
+check("L2 batch exact search equals per-query search", batch_exact.ids == singles_exact)
+check("L3 empty batch search returns no queries",
+      len(t.search_batch([], column="vec", top_k=5, session=session)) == 0)
+try:
+    ids_for(t, queries[0], column="vec", top_k=5, metric="COSINE")
+    check("L4 unknown metric is rejected", False, "no error")
+except ValueError as error:
+    check("L4 unknown metric is rejected", "metric" in str(error), str(error)[:80])
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# Fusion with a zero weight must reduce to the other column's exact order: the
+# candidate narrowing must be the union of both columns' candidates, not their
+# intersection (otherwise rows only ranked by the weighted column disappear).
+dim, n = 24, 1500
+v1 = unit(n, dim)
+v2 = unit(n, dim)
+q = unit(1, dim)[0]
+name = "verify_fusion_zero_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema = pa.schema([pa.field("id", pa.int64(), nullable=False),
+                    pa.field("v1", pa.list_(pa.field("item", pa.float32()), dim), nullable=False),
+                    pa.field("v2", pa.list_(pa.field("item", pa.float32()), dim), nullable=False)])
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "v1", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"},
+                                   {"column": "v2", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(pa.record_batch(
+    [pa.array(list(range(n))), pa.array(v1.tolist(), type=schema.field("v1").type),
+     pa.array(v2.tolist(), type=schema.field("v2").type)], schema=schema))
+time.sleep(6)
+t.rebuild_vector_index()
+qcsv = ", ".join(str(float(x)) for x in q)
+with cat.session(reuse=False) as fusion_session:
+    zero_weight = fusion_session.sql(
+        f'SELECT id FROM "lakesoul"."default"."{name}" '
+        f'ORDER BY 1.0 * inner_product(v1, ARRAY[{qcsv}]) + 0.0 * inner_product(v2, ARRAY[{qcsv}]) DESC LIMIT 10'
+    ).column("id").to_pylist()
+v1_truth = np.argsort(-(v1 @ q))[:10].tolist()
+check("L5 fusion zero weight equals the exact single-column order",
+      zero_weight == v1_truth, f"{zero_weight[:4]} vs {v1_truth[:4]}")
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# Native scan reader options: a low-level per-bucket candidate superset with
+# the reserved distance column; sorting and limiting is the caller's job.
+dim, n, nl = 16, 1200, 16
+base = unit(n, dim)
+q = unit(1, dim)[0]
+name = "verify_native_scan_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema = schema_vec([("vec", dim)])
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": nl, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(batch(list(range(n)), {"vec": base}, schema))
+time.sleep(4)
+t.rebuild_vector_index()
+qcsv = ",".join(f"{float(v):.6f}" for v in q)
+scan = t.scan(columns=["id"]).options(reader_options={
+    "vector_search_query": qcsv,
+    "vector_search_column": "vec",
+    "vector_search_top_k": "10",
+    "vector_search_nprobe": str(nl),
+    "vector_search_metric": "IP",
+    "vector_search_order_by": "true",
+})
+native = scan.to_arrow_table()
+native_ids = native.column("id").to_pylist()
+check("L6 native scan returns a per-bucket candidate superset",
+      10 <= len(native_ids) <= 40, str(len(native_ids)))
+check("L7 native scan exposes the reserved distance column",
+      "__lakesoul_vector_distance" in native.column_names, str(native.column_names))
+ordered = sorted(zip(native_ids, native.column("__lakesoul_vector_distance").to_pylist()),
+                 key=lambda item: item[1])[:10]
+search_ids = ids_for(t, q, column="vec", top_k=10, rerank="index", nprobe=nl)
+check("L8 native scan candidates recover the ANN top-k",
+      len(set(item[0] for item in ordered) & set(search_ids)) >= 9,
+      f"{len(set(item[0] for item in ordered) & set(search_ids))}/10")
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
 if _SESSION is not None:
     _SESSION.close()
 shutil.rmtree("lakesoul_cache_dir", ignore_errors=True)

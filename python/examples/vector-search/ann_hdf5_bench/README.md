@@ -298,7 +298,7 @@ The two new runs in `results/bulk-maintenance/` exercise the first two.
 ## Verification
 
 `verify_maintenance.py` (in this directory) is the functional check for the two
-maintenance APIs and for the vector-search search paths: it runs 72 assertions
+maintenance APIs and for the vector-search search paths: it runs 80 assertions
 covering generation reclamation (GC), idempotency, `keep_generations`, searches
 concurrent with GC, partitioned and multi-column tables, multi-column fusion
 ordering, the deferred write/maintenance workflow, time travel, CDC deletes,
@@ -307,7 +307,7 @@ ordering, the deferred write/maintenance workflow, time travel, CDC deletes,
 
 ```
 PYTHONPATH=python/src python python/examples/vector-search/ann_hdf5_bench/verify_maintenance.py
-# 72 PASS, 0 FAIL
+# 80 PASS, 0 FAIL
 ```
 
 Groups: A generation GC, B concurrent search during GC, C multi-key partitioned
@@ -317,7 +317,8 @@ drop and rebuild), G dropped index and empty table, H API edges (`nprobe`,
 `top_k` clamping, `with_distance`, filter, `rerank=auto`, catalog reopen), I
 20k-row four-partition recall, J multi-column fusion (unpartitioned and
 partitioned, weighted IP sums and L2 distances), K time-travel pins, CDC delete
-tombstones, distance values and input validation. The same verification ran the
+tombstones, distance values and input validation, L batch-search parity, the
+zero-weight fusion edge and the native-scan candidate contract. The same verification ran the
 repository's own suites on this tree: `lakesoul-vector --lib` 129 passed / 2
 ignored, `lakesoul-io --lib` 274 passed / 1 ignored (new shard-layout and fused
 candidate-union unit tests), the datafusion `vector_batch` (9), index-only
@@ -398,8 +399,22 @@ unpartitioned index-only path for the same table. Filtering to one partition
 prunes the other partitions' configs. Batch search, explicit SQL `ORDER BY`
 and `with_distance` return the same ids as `search()` on partitioned tables.
 
-Multi-column fusion is approximate like single-column index ordering: the true
-fused top-k is built from the union of each column's top `10 × top_k` candidates
-per bucket, so a weighted sum over unrelated columns matches the exact ranking
-on 78–94% of the returned rows in the checks (single-column correlated fusion
-reaches 100% because every column ranks the same rows).
+Multi-column fusion reads the union of each column's top `10 × top_k`
+candidates per bucket (a single candidate-narrowing filter is injected after
+all vector requests; text filters still intersect with it). With the union in
+place the fused ordering matches the exact weighted ranking on 100% of the
+returned rows in the checks, and a zero-weight term reduces to the remaining
+column's exact order. Fusion is still an approximate ANN operation: a row that
+no column ranks inside its candidate list cannot appear in the result.
+
+Two more defects were found by a full re-test of the search features and are
+fixed:
+
+7. **Fusion candidate narrowing was still an intersection.** The reader unioned
+   the candidate keys in memory but injected one `pk IN (...)` filter per
+   vector column, so the file scans still saw only rows ranked highly by *every*
+   column. The union filter is now injected once after all vector requests, and
+   fusion fills `LIMIT` with exact fused ordering (recall 1.0 in J/L5).
+8. **Unknown metrics were silently coerced to L2.** `search(metric="COSINE")`
+   returned L2 results; it now raises `ValueError` (L4) and `search_batch`
+   inherits the validation.
