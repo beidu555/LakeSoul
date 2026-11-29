@@ -149,6 +149,23 @@ Notes:
   (0.844) at the cost of a 2x larger index.  No clustering or ordering change was
   made: the remaining GloVe-200 large gap is the probe count, and raising it is
   free with the index-key fast path.
+- **Why is the GloVe-200 recall lower than DeepImage-96 at the same settings?**
+  The angular datasets are unit-normalised and ranked by cosine (`IP`); the
+  truth is the brute-force cosine order, so the comparison is metric-consistent.
+  GloVe's angular distribution is close to isotropic (participation ratio of the
+  centred covariance 171/200 vs 45/96 for DeepImage) and its nearest neighbours
+  only reach ~0.35-0.43 cosine similarity (DeepImage: 0.66-0.74), so the learned
+  `nlist` cells do not track the true neighbourhoods: the exact top-10 of a
+  GloVe query is spread over many more clusters. Measured on the 50k index
+  (`nlist=256`, GloVe-200 IP): recall@10 is 0.793 / 0.871 / 0.924 / 0.962 / 0.971
+  at `nprobe` 16 / 32 / 64 / 128 / 256, while `rerank='exact'` at the same probe
+  counts gives 0.799 / 0.879 / 0.939 / 0.989 / 1.000 - so at low `nprobe` the
+  candidate set (probe coverage) is the limit, not the quantised scoring, and
+  even a full probe still loses ~3% to quantisation. The misses are near-misses:
+  97% of the returned rows are inside the exact top-20. Raising `nprobe` to
+  64-128 (0.924-0.962) costs only ~0.2-0.5 ms thanks to the index-key fast path.
+  This is dataset geometry, not an incremental-maintenance defect: the rebuilt
+  index measures the same.
 - `search_after_load` now waits `--settle-seconds` (default 5 s) for the asynchronous
   automatic index maintenance before measuring, so the number reflects the
   maintained index rather than an in-flight one.
