@@ -7,50 +7,50 @@
   "batch": 2000,
   "rounds": 5,
   "dim": 200,
-  "metric": "IP",
+  "metric": "L2",
   "filesystem": "local",
-  "create_table_ms": 2.3,
+  "create_table_ms": 1.6,
   "load": {
     "chunks": 25,
-    "total_ms": 5889.9,
-    "p50_ms": 215.8,
-    "p95_ms": 334.7,
-    "rows_per_s": 8489.1
+    "total_ms": 6179.5,
+    "p50_ms": 230.5,
+    "p95_ms": 341.5,
+    "rows_per_s": 8091.2
   },
   "search_after_load": {
     "queries": 200,
-    "p50_ms": 23.23,
-    "p95_ms": 24.28,
-    "qps": 41.57,
-    "recall_at_10": 0.8
+    "p50_ms": 3.04,
+    "p95_ms": 3.17,
+    "qps": 286.21,
+    "recall_at_10": 0.756
   },
   "upsert": {
     "rounds": 5,
     "batch": 2000,
-    "p50_ms": 260.5,
-    "p95_ms": 267.0,
-    "total_ms": 1292.2,
-    "rows_per_s": 7738.6
+    "p50_ms": 262.5,
+    "p95_ms": 271.0,
+    "total_ms": 1301.6,
+    "rows_per_s": 7682.9
   },
   "search_after_upserts": {
     "queries": 200,
-    "p50_ms": 29.49,
-    "p95_ms": 31.17,
-    "qps": 33.56,
-    "recall_at_10": 0.796
+    "p50_ms": 3.21,
+    "p95_ms": 3.5,
+    "qps": 259.38,
+    "recall_at_10": 0.762
   },
   "rebuild": {
-    "elapsed_ms": 575.6,
+    "elapsed_ms": 646.9,
     "summary": {
       "status": "ok",
-      "table_name": "ann_bench_glove_small_ip",
+      "table_name": "ann_bench_glove_small_l2",
       "columns": [
         "vec"
       ],
       "results": [
         {
           "status": "ok",
-          "table_name": "ann_bench_glove_small_ip",
+          "table_name": "ann_bench_glove_small_l2",
           "partitions_total": 1,
           "partitions_processed": 1,
           "details": [
@@ -58,7 +58,7 @@
               "status": "ok",
               "shards_total": 4,
               "shards_succeeded": 4,
-              "table_path": "/tmp/lakesoul-ann-bench/glove-small-IP-1795891044",
+              "table_path": "/tmp/lakesoul-ann-bench/glove-small-L2-1795918428",
               "partition_desc": "-5",
               "vector_column": "vec"
             }
@@ -70,10 +70,10 @@
   },
   "search_after_rebuild": {
     "queries": 200,
-    "p50_ms": 3.31,
-    "p95_ms": 3.39,
-    "qps": 294.16,
-    "recall_at_10": 0.805
+    "p50_ms": 3.29,
+    "p95_ms": 5.01,
+    "qps": 283.42,
+    "recall_at_10": 0.762
   },
   "cleaned": true
 }
