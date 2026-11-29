@@ -80,8 +80,8 @@ stable part.
 
 | dataset | group | metric | load rows/s | upsert p50 ms | upsert rows/s | search p50 (load) | recall@10 (load) | rebuild ms | search p50 (rebuilt) | recall@10 (rebuilt) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| gist | small (64/8) | L2 | 655 | 3168 | 631 | 198 ms | 0.952 | 9.5 s | 18.9 ms | 0.915 |
-| gist | large (256/16) | L2 | 599 | 3624 | 552 | 357 ms | 0.947 | 14.8 s | 19.5 ms | 0.906 |
+| gist | small (64/8) | L2 | 2912 | 629 | 3143 | 5.4 ms | 0.932 | 1.9 s | 5.5 ms | 0.925 |
+| gist | large (256/16) | L2 | 2103 | 831 | 1693 | 5.9 ms | 0.920 | 3.2 s | 5.8 ms | 0.886 |
 | deep | small | IP | 10775 | 215 | 9140 | 2.6 ms | 0.946 | 0.4 s | 2.8 ms | 0.946 |
 | deep | small | L2 | 10650 | 215 | 9293 | 2.6 ms | 0.942 | 0.4 s | 2.8 ms | 0.941 |
 | deep | large | IP | 6435 | 482 | 4099 | 2.9 ms | 0.949 | 0.7 s | 3.0 ms | 0.928 |
@@ -98,10 +98,11 @@ Notes:
   which all delta commits have, so incrementally maintained tables always fell
   back to the per-bucket reader path. That path is now eligible for
   candidate-only queries (the loaded shard already applies the mutation masks and
-  no payload is read), and the 10-30x gap disappeared: DeepImage-96 112 -> 2.6 ms
-  (small) / 350 -> 2.8 ms (large), GloVe-200 109 -> 3.0 ms / 267 -> 3.4 ms, with
-  the IP rows improving the same way. `rebuild_vector_index()` is still useful for
-  full retraining and GC but is no longer needed for correctness or latency.
+  no payload is read), and the 10-60x gap disappeared: GIST-960 198 -> 5.4 ms
+  (small) / 357 -> 5.9 ms (large), DeepImage-96 112 -> 2.6 ms / 350 -> 2.8 ms,
+  GloVe-200 109 -> 3.0 ms / 267 -> 3.4 ms, with the IP rows improving the same
+  way. `rebuild_vector_index()` is still useful for full retraining and GC but is
+  no longer needed for correctness or latency.
 - **IP incremental maintenance is fixed** (two defects, both repaired):
   1. the two exact re-scoring paths (reader-side uncovered files and the DataFusion
      pending tail) returned a raw inner product while the RaBitQ resolver reports
