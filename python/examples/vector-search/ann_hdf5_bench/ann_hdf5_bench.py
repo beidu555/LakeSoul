@@ -102,6 +102,53 @@ def make_batch(ids, vectors, vector_type, schema):
     )
 
 
+def current_rss_mb():
+    """Current resident set size of this process, in MiB."""
+    try:
+        with open("/proc/self/statm") as handle:
+            pages = int(handle.read().split()[1])
+        return round(pages * os.sysconf("SC_PAGE_SIZE") / (1024.0 * 1024.0), 1)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def brute_force_topk_split(base, extras, queries, k):
+    """Brute-force top-k over ``base`` plus appended rows, without stacking.
+
+    ``base`` is the live row store (overwrites are applied in place), ``extras``
+    is a list of ``(ids, vectors)`` arrays for appended rows.  Keeping the two
+    apart avoids the full-dataset copies a ``{id: vector}`` dict and a stacked
+    truth matrix would need.
+    """
+    base_len = len(base)
+    extra_ids = (
+        np.concatenate([ids for ids, _ in extras]) if extras else np.empty(0, np.int64)
+    )
+    out = []
+    for query in queries:
+        dist = np.empty(base_len + len(extra_ids), dtype=np.float32)
+        for start in range(0, base_len, 20_000):
+            chunk = base[start : start + 20_000]
+            dist[start : start + len(chunk)] = np.sum(
+                (chunk - query[None, :]) ** 2, axis=1
+            )
+        offset = base_len
+        for _, vectors in extras:
+            dist[offset : offset + len(vectors)] = np.sum(
+                (vectors - query[None, :]) ** 2, axis=1
+            )
+            offset += len(vectors)
+        top = np.argpartition(dist, k)[:k]
+        top = top[np.argsort(dist[top])]
+        out.append(
+            [
+                int(row) if row < base_len else int(extra_ids[row - base_len])
+                for row in top
+            ]
+        )
+    return out
+
+
 def directory_size(root):
     """Total bytes below *root* (0 when it does not exist yet)."""
     total = 0
@@ -215,12 +262,13 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
         }
 
         session = catalog.session(reuse=False)
-        visible = {i: base[i].copy() for i in range(len(base))}
+        # The harness keeps one live row store: overwrites mutate `base` in
+        # place and appended rows live in `extras`, so measuring recall never
+        # duplicates the (multi-GB) dataset.
+        extras = []
 
         def refresh_truth():
-            ids = sorted(visible)
-            vectors = np.stack([visible[i] for i in ids])
-            return brute_force_topk(ids, vectors, query, 10)
+            return brute_force_topk_split(base, extras, query, 10)
 
         def measure_search(label):
             truth = refresh_truth()
@@ -241,6 +289,7 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
                 hits += len(set(got) & set(truth[i])) / 10.0
             result[label] = {
                 "queries": len(query),
+                "rss_mb": current_rss_mb(),
                 "p50_ms": round(percentile(lat, 50), 2),
                 "p95_ms": round(percentile(lat, 95), 2),
                 "qps": round(len(query) / (sum(lat) / 1000.0), 2),
@@ -268,8 +317,17 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
                 make_batch([p[0] for p in pairs], np.stack([p[1] for p in pairs]), vector_type, schema)
             )
             upserts.append((time.perf_counter() - t0) * 1000.0)
-            for i, v in pairs:
-                visible[i] = v.copy()
+            new_ids = [row_id for row_id, _ in pairs if row_id >= len(base)]
+            if new_ids:
+                new_vectors = np.stack(
+                    [vector for row_id, vector in pairs if row_id >= len(base)]
+                ).astype(np.float32)
+                extras.append(
+                    (np.asarray(new_ids, dtype=np.int64), new_vectors)
+                )
+            for row_id, vector in pairs:
+                if row_id < len(base):
+                    base[row_id] = vector
         result["upsert"] = {
             "rounds": args.rounds,
             "batch": args.batch,
@@ -314,6 +372,7 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
                 "cpu_user_s": round(usage.ru_utime, 2),
                 "cpu_sys_s": round(usage.ru_stime, 2),
                 "max_rss_mb": round(usage.ru_maxrss / 1024.0, 1),
+                "rss_mb_now": current_rss_mb(),
             }
         except Exception:  # noqa: BLE001 - timings must never fail a run
             pass
