@@ -162,6 +162,68 @@ pub fn derive_index_prefixes(
     result
 }
 
+/// Render the file-derived ("legacy") layout of a logical index shard.
+///
+/// Builders that only know a shard's files derive their prefix from the first
+/// file's parent ([`shard_index_prefix`]). For a partitioned table that parent
+/// already contains the partition directory, so the index lands inside it as
+/// `<table_root>/<partition_path>/_vector_index/<column>/-5/<bucket>`. The
+/// catalog's canonical layout instead puts the partition under the index
+/// directory (`canonical_index_prefix`). Both layouts exist in the wild (the
+/// Python maintenance path and the inline Rust auto-build use the file-derived
+/// one; the maintenance worker and SQL writes use the canonical one), so the
+/// reader has to be able to resolve either.
+///
+/// `logical_partition_desc` uses the same metadata encoding as
+/// [`canonical_index_prefix`]; its entries become nested directories. `-5`
+/// (or empty) yields the unpartitioned layout, which already equals the
+/// canonical one.
+pub fn legacy_partition_index_prefix(
+    table_root: &str,
+    logical_partition_desc: &str,
+    bucket_id: u32,
+    kind: IndexKind,
+    column: &str,
+) -> crate::Result<String> {
+    if !valid_component(column) {
+        return Err(report!("invalid index column path component: '{}'", column));
+    }
+    if logical_partition_desc.is_empty() || logical_partition_desc == "-5" {
+        // Unpartitioned shards already use the canonical layout.
+        return canonical_index_prefix(table_root, "-5", bucket_id, kind, column);
+    }
+    let root = StorePath::parse(table_root)
+        .ok_or_else(|| report!("invalid index table root: '{}'", table_root))?;
+    let partition_path =
+        if logical_partition_desc.is_empty() || logical_partition_desc == "-5" {
+            "-5".to_string()
+        } else {
+            let mut entries = Vec::new();
+            for entry in logical_partition_desc.split(',') {
+                let Some((key, _value)) = entry.split_once('=') else {
+                    return Err(report!(
+                        "invalid logical partition descriptor: '{}'",
+                        logical_partition_desc
+                    ));
+                };
+                if !valid_component(key) || !valid_relative_path(entry) {
+                    return Err(report!(
+                        "invalid logical partition descriptor: '{}'",
+                        logical_partition_desc
+                    ));
+                }
+                entries.push(entry);
+            }
+            entries.join("/")
+        };
+    let path = root.path.trim_end_matches('/');
+    let separator = if path.is_empty() { "" } else { "/" };
+    Ok(format!(
+        "{path}{separator}{partition_path}/{}/{column}/-5/{bucket_id}",
+        kind.directory()
+    ))
+}
+
 /// Derive a prefix using the first file's parent as the table prefix.
 ///
 /// Kept for callers that have no table metadata. The parent may itself contain
@@ -266,6 +328,48 @@ pub fn strip_scheme(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use super::legacy_partition_index_prefix;
+    use lakesoul_common::IndexKind;
+
+    #[test]
+    fn legacy_layout_matches_the_file_derived_partition_prefix() {
+        // File-derived builders put a partitioned index inside the partition
+        // directory with the synthetic "-5" partition segment.
+        assert_eq!(
+            legacy_partition_index_prefix(
+                "file:///tmp/tbl",
+                "grp=a",
+                2,
+                IndexKind::Vector,
+                "vec"
+            )
+            .unwrap(),
+            "/tmp/tbl/grp=a/_vector_index/vec/-5/2"
+        );
+        // Multi-key partitions become nested directories, metadata order kept.
+        assert_eq!(
+            legacy_partition_index_prefix(
+                "/tmp/tbl",
+                "a=1,b=2",
+                0,
+                IndexKind::Vector,
+                "vec"
+            )
+            .unwrap(),
+            "/tmp/tbl/a=1/b=2/_vector_index/vec/-5/0"
+        );
+        // Unpartitioned tables already share the canonical layout.
+        assert_eq!(
+            legacy_partition_index_prefix("/tmp/tbl", "-5", 1, IndexKind::Vector, "vec")
+                .unwrap(),
+            "/tmp/tbl/_vector_index/vec/-5/1"
+        );
+        assert!(
+            legacy_partition_index_prefix("/tmp/tbl", "bad", 0, IndexKind::Vector, "vec")
+                .is_err()
+        );
+    }
+
     use super::*;
 
     #[test]

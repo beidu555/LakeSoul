@@ -285,24 +285,43 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
             return brute_force_topk_split(base, extras, query, 10)
 
         def measure_search(label):
-            truth = refresh_truth()
-            lat = []
-            hits = 0
-            for i, q in enumerate(query):
-                t0 = time.perf_counter()
-                batch = table.search(
-                    q,
-                    column="vec",
-                    top_k=10,
-                    rerank="index",
-                    nprobe=args.nprobe,
-                    session=session,
-                )
-                lat.append((time.perf_counter() - t0) * 1000.0)
-                got = batch.column("id").to_pylist()
-                hits += len(set(got) & set(truth[i])) / 10.0
+            # Search now fails loudly when the index has not been maintained
+            # yet (instead of returning unordered rows). Under CPU load the
+            # asynchronous post-write maintenance can lag behind the default
+            # settle window, so wait a little longer and retry the phase.
+            attempts = 0
+            while True:
+                try:
+                    truth = refresh_truth()
+                    lat = []
+                    hits = 0
+                    for i, q in enumerate(query):
+                        t0 = time.perf_counter()
+                        batch = table.search(
+                            q,
+                            column="vec",
+                            top_k=10,
+                            rerank="index",
+                            nprobe=args.nprobe,
+                            session=session,
+                        )
+                        lat.append((time.perf_counter() - t0) * 1000.0)
+                        got = batch.column("id").to_pylist()
+                        hits += len(set(got) & set(truth[i])) / 10.0
+                    break
+                except Exception as error:  # noqa: BLE001 - retry a slow maintenance
+                    if attempts >= 3 or "vector index is unavailable" not in str(error):
+                        raise
+                    attempts += 1
+                    print(
+                        f"maintenance still running for {label}; "
+                        f"retry {attempts}/3 in 10 s",
+                        flush=True,
+                    )
+                    time.sleep(10)
             result[label] = {
                 "queries": len(query),
+                "settle_retries": attempts,
                 "rss_mb": current_rss_mb(),
                 "p50_ms": round(percentile(lat, 50), 2),
                 "p95_ms": round(percentile(lat, 95), 2),

@@ -71,6 +71,22 @@ impl VectorShardIdentity {
             column,
         )
     }
+
+    /// File-derived ("legacy") layout of this shard's index directory.
+    ///
+    /// Builders that derive the prefix from the data files put a partitioned
+    /// table's index inside the partition directory instead of under the
+    /// canonical index root. Readers probe both layouts so existing indexes
+    /// stay reachable.
+    pub fn legacy_prefix_for_column(&self, column: &str) -> IoResult<String> {
+        crate::vector::prefix::legacy_partition_index_prefix(
+            &self.table_root,
+            &self.partition_desc,
+            self.bucket_id,
+            IndexKind::Vector,
+            column,
+        )
+    }
 }
 
 /// Why a shard could not be loaded from its commit.
@@ -1197,8 +1213,20 @@ fn matching_shard<'a>(
     resolved_shards: &'a [ResolvedIndex],
     identity: Option<&VectorShardIdentity>,
 ) -> IoResult<Option<&'a ResolvedIndex>> {
-    let index_prefix = match identity {
-        Some(identity) => identity.prefix_for_column(vector_column)?,
+    let mut expected = match identity {
+        Some(identity) => {
+            // Both index layouts exist for partitioned tables: the canonical
+            // catalog layout and the file-derived one where the index sits
+            // inside the partition directory. The caller resolved one of
+            // them; accept either here.
+            let mut prefixes = vec![identity.prefix_for_column(vector_column)?];
+            if let Ok(legacy) = identity.legacy_prefix_for_column(vector_column)
+                && legacy != prefixes[0]
+            {
+                prefixes.push(legacy);
+            }
+            prefixes
+        }
         None => {
             let prefixes = derive_index_prefixes(
                 file_paths,
@@ -1209,13 +1237,18 @@ fn matching_shard<'a>(
             let Some((prefix, _bucket_id)) = prefixes.first() else {
                 return Ok(None);
             };
-            prefix.clone()
+            vec![prefix.clone()]
         }
     };
-    let normalized = index_prefix.trim_end_matches('/');
+    for prefix in expected.iter_mut() {
+        let trimmed = prefix.trim_end_matches('/').to_string();
+        *prefix = trimmed;
+    }
     Ok(resolved_shards.iter().find(|shard| {
         shard.is_kind(IndexKind::Vector)
-            && shard.index_prefix.trim_end_matches('/') == normalized
+            && expected
+                .iter()
+                .any(|prefix| shard.index_prefix.trim_end_matches('/') == prefix.as_str())
     }))
 }
 

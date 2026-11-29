@@ -551,7 +551,17 @@ impl GroupFiles {
                         .map_err(|error| {
                             DataFusionError::External(error.into_boxed_error())
                         })?;
-                index_prefixes.push((prefix, identity.bucket_id));
+                index_prefixes.push((prefix.clone(), identity.bucket_id));
+                // Builders that derive the shard prefix from its data files
+                // place a partitioned table's index inside the partition
+                // directory; register that layout too so catalog resolution
+                // finds either generation. Only one of the two normally
+                // exists and the reader skips unresolved prefixes.
+                if let Ok(legacy) = identity.legacy_prefix_for_column(&column.column)
+                    && legacy != prefix
+                {
+                    index_prefixes.push((legacy, identity.bucket_id));
+                }
             } else {
                 index_prefixes.extend(lakesoul_io::index::prefix::derive_index_prefixes(
                     &file_uris,
@@ -3708,6 +3718,23 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
                 batches = candidates.len(),
                 "vector search exec profile"
             );
+        }
+        // The optimizer removed the distance sort for index-only ordering.
+        // The reader attaches the index distance as a reserved column; when
+        // no index shard was resolvable there is nothing to order by and the
+        // fallback scan would return arbitrary rows. Fail loudly instead.
+        if self.vector_search.order_by
+            && candidates.iter().any(|batch| {
+                batch
+                    .schema()
+                    .field_with_name(lakesoul_io::vector::score::VECTOR_DISTANCE_FIELD)
+                    .is_err()
+            })
+        {
+            return Err(DataFusionError::Execution(format!(
+                "vector index is unavailable for column '{}' on this table;                  run vector index maintenance (rebuild_vector_index) first or                  use rerank='exact'",
+                self.vector_search.columns[0].column
+            )));
         }
         let batches = if self.verified_source_mode {
             datafusion::physical_plan::metrics::MetricBuilder::new(&self.metrics)

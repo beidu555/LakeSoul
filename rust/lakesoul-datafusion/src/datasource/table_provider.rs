@@ -2227,10 +2227,15 @@ impl LakeSoulTableProvider {
                         .map_err(|error| {
                             DataFusionError::External(error.into_boxed_error())
                         })?;
-                if !shards
-                    .iter()
-                    .any(|shard| shard.trim_end_matches('/') == expected)
-                {
+                let legacy = identity.legacy_prefix_for_column(&column.column).ok();
+                let present = shards.iter().any(|shard| {
+                    let shard = shard.trim_end_matches('/');
+                    shard == expected.trim_end_matches('/')
+                        || legacy
+                            .as_deref()
+                            .is_some_and(|legacy| shard == legacy.trim_end_matches('/'))
+                });
+                if !present {
                     // Physical/legacy entries are not aliases for this logical
                     // shard. Keep the conservative full-scan fallback.
                     record_fallback("index_missing");
@@ -2862,6 +2867,18 @@ impl LakeSoulTableProvider {
         );
         let classify_ms = classify_started.elapsed().as_secs_f64() * 1000.0;
 
+        // Remember whether the plan asked for index-only ordering before the
+        // request value is moved into the exec builder below: if no exec can
+        // be built, the removed `Sort` cannot be restored here.
+        let index_only_column = vector_search.as_ref().and_then(|request| {
+            request.order_by.then(|| {
+                request
+                    .columns
+                    .first()
+                    .map(|column| column.column.clone())
+                    .unwrap_or_default()
+            })
+        });
         // Vector search pushdown: when the optimizer annotated the scan
         // with the vector-search marker, read only the index candidates
         // through the native reader.  The `Sort` + `Limit` above the scan
@@ -2880,6 +2897,19 @@ impl LakeSoulTableProvider {
             record_scan_strategy("vector_index");
             debug!(strategy = "vector_index", "selected scan strategy");
             return Ok(exec);
+        }
+
+        // Index-only ordering was requested but no vector exec could be
+        // built (no index yet, a dropped partition, an unsupported merge
+        // semantics, ...). The optimizer removed the distance sort for that
+        // ordering, so returning the regular scan here would emit unordered
+        // rows; fail loudly instead of silently answering with garbage.
+        if let Some(column) = &index_only_column {
+            return Err(DataFusionError::Execution(format!(
+                "vector index is unavailable for column '{column}' on this table; \
+                 run vector index maintenance (rebuild_vector_index) first or \
+                 use rerank='exact'"
+            )));
         }
 
         // Text search pushdown: the marker switches the scan to the text
