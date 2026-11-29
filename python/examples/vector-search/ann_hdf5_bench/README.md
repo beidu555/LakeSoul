@@ -140,10 +140,15 @@ Notes:
   with the fast path in place, gives 0.833 at `nprobe=24` and 0.861 at
   `nprobe=32` while the query p50 stays at ~3.3 ms (extra probes are almost free
   now that the index-key path serves the query).  Raise `nprobe` when recall
-  matters more than the last few microseconds.  An offline probe-order study
-  (dot vs cosine vs norm-weighted centroid scores on a 12.5k-row shard) found
-  the current `dot(query, centroid)` order already the best of the simple
-  heuristics, so no ordering change was made.
+  matters more than the last few microseconds.
+- Offline clustering study on a 12.5k-row shard (same shape, `nprobe=16`):
+  the current `dot(query, centroid)` probe order already beat cosine and
+  norm-weighted centroid scores (0.751 probe coverage vs 0.734/0.741/0.658/0.597),
+  spherical (cosine) k-means centroids were worse (0.734), and the only
+  mechanism that raised coverage was assigning every vector to two clusters
+  (0.844) at the cost of a 2x larger index.  No clustering or ordering change was
+  made: the remaining GloVe-200 large gap is the probe count, and raising it is
+  free with the index-key fast path.
 - `search_after_load` now waits `--settle-seconds` (default 5 s) for the asynchronous
   automatic index maintenance before measuring, so the number reflects the
   maintained index rather than an in-flight one.
