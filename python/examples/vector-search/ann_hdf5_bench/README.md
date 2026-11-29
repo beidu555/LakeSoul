@@ -244,3 +244,49 @@ Notes on the full-size numbers:
   `upsert.round_ms`, `rebuild.repeat_ms`, `load.index_bytes_after_load`,
   `rebuild.index_bytes_after_rebuild`, per-phase `latency_ms` and `rss_mb`, and
   `process.cpu_user_s` / `cpu_sys_s` / `max_rss_mb`.
+
+## How to reduce the ingest, compaction and GC costs
+
+The measurements above identify four costs and the levers that address them.
+The two new runs in `results/bulk-maintenance/` exercise the first two.
+
+1. **Per-commit index upkeep dominates ingest (`upsert cost ~= load cost`).**
+   Every write commit synchronously runs index maintenance, so a 50k-row round
+   costs about as much as a 50k-row load commit. Set the table property
+   `vector_index_maintenance=deferred` and run one maintenance pass per ingest
+   burst instead: GloVe-200 (1,183,514 rows, 24 x 50k commits) loads in 43.8 s
+   (27.0k rows/s) instead of 74.1 s (16.0k rows/s), then one
+   `rebuild_vector_index()` costs 8.0 s (vs. 19.9 s on the drift-rebuilt index),
+   and the maintained index serves 3.8 ms p50 with 0.825 recall@10 - slightly
+   better than the auto-maintained 0.809, because it trains once on the full
+   data instead of rebuilding several times mid-load. Recall is only available
+   after the maintenance pass; until then searches fall back to exact scans.
+2. **Compaction rewrites a generation and the old one is kept.** A rebuild is a
+   full retrain+write (4.4 / 15.1-19.9 / 60.7 s for the three datasets) and a
+   repeat call costs the same, so schedule it between bursts rather than per
+   commit (the deferred mode above does exactly that). Each rebuild adds one
+   complete generation to `_vector_index/` (162 MB per generation for 1M
+   DeepImage-96), which is the 2.0-2.4x directory growth measured earlier.
+3. **Reclaim superseded generations with the new GC API.** `table.
+   gc_vector_index_objects(grace_seconds=..., keep_generations=1)` sweeps every
+   shard's retired commits/generations while respecting pins, leases and a
+   reader-protection grace. Measured on 1M DeepImage-96: 809 -> 445 MB in
+   776 ms (54 retired commits, 13,857 objects, 364 MB deleted); the small
+   1M-row demo run went 522 -> 162 MB in 762 ms. Use a grace of >=300 s in
+   production, and run the sweep after compaction (or via the datafusion
+   maintenance worker) so the directory stays at the live generation size.
+4. **Large high-dimensional shards need a bigger L1 budget.** For GIST-960
+   (1M rows, 250k-vector/960-dim shards, ~626 MB of index per shard) the
+   default 512 MiB L1 cache cannot keep a shard resident, so queries reload it:
+   p50 251-253 ms after load and after rebuild, vs. 19-20 ms with
+   `LAKESOUL_VECTOR_MEMORY_BYTES=8GiB` at unchanged recall. Size the budget to
+   the live index (four shards of a partition) or enable the L2 disk cache
+   (`LAKESOUL_CACHE_PATH` / `LAKESOUL_CACHE_SIZE`). A budget-aware
+   `LAKESOUL_VECTOR_LAZY_INDEX=auto` rule (switching to lazy clusters when a
+   shard exceeds the cache budget) was implemented and measured: lazy gave
+   253 ms vs 251 ms eager on the same 1M load, i.e. no improvement, so that
+   rule was rolled back and the budget remains the lever.
+- The benchmark can reproduce these workflows: `--deferred-maintenance` writes
+  with `vector_index_maintenance=deferred`, runs one explicit maintenance pass
+  after the load, and every run now records `rebuild.gc_elapsed_ms`,
+  `index_bytes_before_gc`/`index_bytes_after_gc` and the GC report.

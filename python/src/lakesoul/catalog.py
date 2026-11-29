@@ -1997,6 +1997,90 @@ class LakeSoulTable:
             ),
         )
 
+    def gc_vector_index_objects(
+        self,
+        *,
+        column: str | None = None,
+        partitions: Sequence[str] | Mapping[str, str] | None = None,
+        grace_seconds: float = 300.0,
+        keep_generations: int = 1,
+    ) -> dict[str, Any]:
+        """Reclaim superseded vector-index generations of this table.
+
+        A compaction publishes a new generation and keeps the previous ones in
+        ``_vector_index/...``; this sweep deletes the generations the current
+        commit no longer references (respecting pins/leases, the
+        ``grace_seconds`` reader window and ``keep_generations``). Run it after
+        a compaction, in a maintenance window or from the background
+        maintenance job, so the index directory does not grow by one generation
+        per rebuild. Rows are unaffected: only index-derived objects are
+        removed.
+
+        Args:
+            column: vector column to sweep; ``None`` sweeps every declared
+                vector column.
+            partitions: partition descriptors (or a partition-column mapping);
+                ``None`` sweeps every partition.
+            grace_seconds: reader-protection period before object deletion.
+            keep_generations: number of recent generations to keep.
+        """
+        from .vector_index import gc_vector_index_objects as _gc
+
+        if partitions is not None and not isinstance(partitions, (list, tuple, set)):
+            partitions = [self._partition_desc(partitions)]
+        elif partitions is not None:
+            partitions = list(partitions)
+        configs = _index.table_index_configs(self, "vector")
+        columns = (
+            [column]
+            if column is not None
+            else [entry["column"] for entry in configs]
+        )
+        if not columns:
+            raise ValueError(
+                f"Table '{self.name}' declares no vector index column to sweep."
+            )
+        store_config = _index.default_object_store_config(
+            catalog=self._catalog, table=self
+        )
+        results = [
+            _gc(
+                self.name,
+                self.namespace,
+                column=vector_column,
+                partitions=partitions,
+                grace_seconds=grace_seconds,
+                keep_generations=keep_generations,
+                store_config=store_config,
+            )
+            for vector_column in columns
+        ]
+        if len(results) == 1:
+            return results[0]
+        totals: dict[str, Any] = {
+            "status": "ok",
+            "table_name": self.name,
+            "namespace": self.namespace,
+            "columns": columns,
+            "shards_scanned": 0,
+            "commits_deleted": 0,
+            "objects_deleted": 0,
+            "bytes_deleted": 0,
+            "orphan_shards_deleted": 0,
+            "details": [],
+        }
+        for report in results:
+            for key in (
+                "shards_scanned",
+                "commits_deleted",
+                "objects_deleted",
+                "bytes_deleted",
+                "orphan_shards_deleted",
+            ):
+                totals[key] += int(report.get(key, 0) or 0)
+            totals["details"].extend(report.get("details", []))
+        return totals
+
     def rebuild_vector_index(
         self,
         *,
