@@ -364,6 +364,7 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
         gc_elapsed_ms = None
         gc_report = None
         gc_bytes_before = directory_size(table_root / "_vector_index")
+        gc_error = None
         try:
             gc_started = time.perf_counter()
             gc_report = table.gc_vector_index_objects(
@@ -373,11 +374,17 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
         except (AttributeError, TypeError):
             # Older wheels do not expose the index-generation GC yet.
             gc_report = None
+        except Exception as error:  # noqa: BLE001 - best-effort maintenance
+            # A concurrent reader pin can defer/deny the sweep; the run and the
+            # index are still valid, so record it instead of failing.
+            gc_report = None
+            gc_error = f"{type(error).__name__}: {error}"
         result["rebuild"] = {
             "elapsed_ms": round(rebuild_ms, 1),
             "repeat_ms": round(rebuild_again_ms, 1),
             "gc_elapsed_ms": gc_elapsed_ms,
             "gc_report": gc_report,
+            "gc_error": gc_error,
             "index_bytes_before_gc": gc_bytes_before,
             "index_bytes_after_gc": directory_size(table_root / "_vector_index"),
             "index_bytes_after_rebuild": directory_size(

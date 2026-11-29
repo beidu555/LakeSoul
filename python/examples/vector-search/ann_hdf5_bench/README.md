@@ -212,6 +212,10 @@ Notes on the full-size numbers:
   GIST-960 that is another ~1.9 GB of codes/parameters on top of the cached
   previous generation. A query-only server does not need the dataset copy, so
   its steady-state footprint is the index cache plus a few MB of buffers.
+- The `index bytes load -> rebuilt` column is measured **before** any GC
+  pass; it counts every generation still present in `_vector_index/` (see the
+  GC note below and the `results/bulk-maintenance/` runs, which record the
+  post-GC size).
 - **The index directory grows by one full generation per compaction.** The
   rebuild publishes a new generation but nothing in the Python write/maintenance
   path deletes the superseded one (the datafusion maintenance worker has that
@@ -290,3 +294,45 @@ The two new runs in `results/bulk-maintenance/` exercise the first two.
   with `vector_index_maintenance=deferred`, runs one explicit maintenance pass
   after the load, and every run now records `rebuild.gc_elapsed_ms`,
   `index_bytes_before_gc`/`index_bytes_after_gc` and the GC report.
+
+## Verification and known pre-existing defects
+
+`verify_maintenance.py` (in this directory) is the functional check for the two
+maintenance APIs: it runs 25 assertions covering generation reclamation
+(GC), idempotency, `keep_generations`, searches concurrent with GC, partitioned
+and multi-column tables, and the deferred write/maintenance workflow.
+`results/` and `results/scale/` are produced by the benchmark, not by it.
+
+```
+PYTHONPATH=python/src python python/examples/vector-search/ann_hdf5_bench/verify_maintenance.py
+# 25 PASS, 0 FAIL, 2 KNOWN
+```
+
+The same verification also ran the repository's own suites on the merged tree:
+`lakesoul-vector --lib` 129 passed / 2 ignored, `lakesoul-io --lib` 271 passed /
+1 ignored, the datafusion `vector_batch` / index-only ordering / mutation-fast-
+path tests, `cargo fmt --all --check`, and (against a metadata store whose
+`LAKESOUL_PG_USERNAME`/`LAKESOUL_PG_PASSWORD` match the native client) the Python
+`test_vector_index_validation.py` (15 passed), `test_native_session.py`
+(14 passed, 1 skipped), `test_shard_partition_regression.py` (2 passed) and
+`test_daft_write_autobuild.py` (1 passed).
+
+Two **pre-existing** defects were found while verifying (they reproduce with the
+index-only fast path disabled and are unrelated to incremental maintenance or to
+the GC/deferred features above):
+
+1. **Partitioned tables with `rerank='index'` return wrong rows.** The index
+   rerank path for a partitioned table returns arbitrary small row ids instead
+   of the true neighbours; `rerank='exact'` is correct (recall 1.0 in the
+   check). Until this is fixed, use `rerank='exact'` for partitioned tables or
+   query them without `partition_by`. (The datafusion suite already carried
+   `sql_vector_search_range_partitioned_table` as a known failing test.)
+2. **Index-rerank search before the first maintenance pass is meaningless.**
+   With `vector_index_maintenance=deferred` and no index built yet (or after the
+   index is dropped), `rerank='index'` returns arbitrary rows instead of failing
+   or falling back; `rerank='exact'` is correct. Run the maintenance pass before
+   serving queries, or use exact rerank for the first reads.
+
+The benchmark's GC phase is best-effort: when a concurrent reader pin makes the
+sweep defer, the run records `rebuild.gc_error` instead of failing and keeps the
+measured numbers.
