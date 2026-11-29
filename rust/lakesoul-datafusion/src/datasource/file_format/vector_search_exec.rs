@@ -1079,9 +1079,12 @@ impl LakeSoulVectorSearchExec {
                     serde_json::Value::Array(requests).to_string(),
                 );
             }
-            if self.vector_search.order_by {
-                // Index-only ordering: the reader appends the index distance per
-                // candidate row and the vector column drops out of the scan.
+            if self.vector_search.order_by && self.vector_search.is_single() {
+                // Single-column index-only ordering: the reader appends the
+                // index distance per candidate row and the vector column drops
+                // out of the scan.  Fusion keeps the reader in candidate mode:
+                // the distance of only one column cannot order the weighted
+                // sum, so the exec ranks the union by the stored vectors.
                 builder = builder
                     .with_option(OPTION_KEY_VECTOR_SEARCH_ORDER_BY, "true".to_string());
             }
@@ -3374,7 +3377,7 @@ impl LakeSoulVectorSearchExec {
         if candidates.is_empty() {
             return Ok(candidates);
         }
-        let ranked = if self.vector_search.order_by {
+        let ranked = if self.vector_search.order_by && self.vector_search.is_single() {
             let ranked_schema = candidates[0].schema();
             order_by_index_distance(candidates, &ranked_schema)?
         } else {
@@ -3724,6 +3727,7 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
         // no index shard was resolvable there is nothing to order by and the
         // fallback scan would return arbitrary rows. Fail loudly instead.
         if self.vector_search.order_by
+            && self.vector_search.is_single()
             && candidates.iter().any(|batch| {
                 batch
                     .schema()
@@ -3790,8 +3794,22 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
                 );
             }
             kept
-        } else if self.vector_search.order_by {
+        } else if self.vector_search.order_by && self.vector_search.is_single() {
             order_by_index_distance(candidates, &schema)?
+        } else if self.vector_search.order_by {
+            // Weighted fusion over several columns: the optimizer removed the
+            // distance sort, so the exec has to produce the fused order itself.
+            // The per-column index distances are only available for the rows
+            // ranked highly by every column (the reader no longer forces the
+            // intersection), so rank the candidate union by the stored vectors
+            // exactly, then keep the rows the limit may return.
+            let ranked =
+                rank_by_exact_distance(&self.vector_search, primary_metric, candidates)?;
+            if ranked.is_empty() {
+                Vec::new()
+            } else {
+                vec![take_first_rows(&ranked, self.keep_rows())?]
+            }
         } else {
             candidates
         };

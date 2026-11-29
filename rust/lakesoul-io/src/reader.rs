@@ -729,9 +729,13 @@ impl LakeSoulReader {
                         &key_codec,
                         &keys,
                     )?;
+                    // Fusion (several searched columns) needs every column's
+                    // candidates: the weighted order can only be computed on
+                    // the union, and intersecting would leave only the (often
+                    // tiny) set of rows ranked highly by every column.
                     vector_keys = Some(match vector_keys {
                         None => keys,
-                        Some(previous) => intersect_keys(previous, keys),
+                        Some(previous) => union_keys(previous, keys),
                     });
                     // Convert every per-request score into a caller-facing
                     // distance ("smaller is better"), so the weighted fusion
@@ -1022,15 +1026,19 @@ impl Drop for CheckedVectorStream {
 }
 
 /// Keep only the keys shared by two candidate sets (multi-index AND).
-fn intersect_keys(
+fn union_keys(
     previous: Vec<lakesoul_vector::IndexKey>,
     incoming: Vec<lakesoul_vector::IndexKey>,
 ) -> Vec<lakesoul_vector::IndexKey> {
-    let set: std::collections::HashSet<_> = previous.into_iter().collect();
-    incoming
-        .into_iter()
-        .filter(|key| set.contains(key))
-        .collect()
+    let mut set: std::collections::HashSet<lakesoul_vector::IndexKey> =
+        previous.into_iter().collect();
+    let mut result: Vec<lakesoul_vector::IndexKey> = set.iter().cloned().collect();
+    for key in incoming {
+        if set.insert(key.clone()) {
+            result.push(key);
+        }
+    }
+    result
 }
 
 /// A thread-safe wrapper for LakeSoulReader that can be used in synchronous contexts.
@@ -1207,6 +1215,27 @@ mod tests {
     use arrow::util::pretty::print_batches;
 
     use rand::Rng;
+
+    #[test]
+    fn fused_search_keeps_the_union_of_every_columns_candidates() {
+        let first = vec![
+            lakesoul_vector::IndexKey::new([1u8]),
+            lakesoul_vector::IndexKey::new([2u8]),
+            lakesoul_vector::IndexKey::new([3u8]),
+        ];
+        let second = vec![
+            lakesoul_vector::IndexKey::new([3u8]),
+            lakesoul_vector::IndexKey::new([4u8]),
+        ];
+        let union = union_keys(first.clone(), second.clone());
+        assert_eq!(union.len(), 4);
+        assert!(union.contains(&lakesoul_vector::IndexKey::new([1u8])));
+        assert!(union.contains(&lakesoul_vector::IndexKey::new([4u8])));
+        // Repeating an existing key must not duplicate the candidate row.
+        assert_eq!(union_keys(first.clone(), first).len(), 3);
+        // The first call (no previous candidates) is the normal append path.
+        assert_eq!(union_keys(Vec::new(), second).len(), 2);
+    }
 
     #[test]
     fn test_reader_local_blocked() -> Result<()> {

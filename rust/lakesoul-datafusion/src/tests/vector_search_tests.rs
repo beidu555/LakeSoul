@@ -3176,6 +3176,60 @@ async fn sql_vector_search_cdc_drops_tombstones() {
         }
     }
     assert_eq!(rows, 10, "filter + CDC path must fill the limit");
+
+    // Index-only ordering must drop tombstones as well: the CDC column keeps
+    // the PK-only fast path away, so the reader has to re-read the candidates
+    // and the merge-on-read view must not serve a deleted key's vector.
+    let mut session_config = crate::create_lakesoul_session_config().unwrap();
+    session_config
+        .options_mut()
+        .extensions
+        .insert(LakeSoulVectorSearchConfig {
+            // Full probe: this assertion is about tombstone filtering, not
+            // about approximation quality.
+            nprobe: 16,
+            rerank: "index".to_string(),
+            ..Default::default()
+        });
+    let index_ctx = crate::create_lakesoul_session_ctx_with_config(
+        Arc::new(MetaDataClient::from_env().await.unwrap()),
+        &default_args(),
+        session_config,
+    )
+    .unwrap();
+    let batches = index_ctx
+        .sql(&format!(
+            "select id from \"lakesoul\".default.{table_name} \
+             order by inner_product(vec, ARRAY[{q}]) desc limit 10"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut index_ids = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::UInt64Array>()
+            .expect("id column");
+        for id in ids.values().iter() {
+            assert!(
+                id % 10 != 0,
+                "deleted id {id} must not be returned in index mode"
+            );
+            index_ids.push(*id);
+        }
+    }
+    assert_eq!(index_ids.len(), 10, "index CDC path must fill the limit");
+    // The point is tombstone filtering, not index recall: quantized index
+    // ordering may rank a few visible neighbours just outside the top ten.
+    let index_hits = index_ids.iter().filter(|id| expected.contains(id)).count();
+    assert!(
+        index_hits >= 5,
+        "index CDC recall {index_hits}/10, returned={index_ids:?}"
+    );
 }
 
 fn partitioned_vector_schema() -> SchemaRef {
@@ -3605,6 +3659,130 @@ async fn sql_vector_search_multi_column_fusion() {
     assert!(
         recall >= 0.5,
         "index fusion recall {recall}, got {index_ids:?} truth {truth:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_vector_search_multi_column_fusion_independent_columns() {
+    use crate::tests::create_table_with_vector_index;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "vec_search_sql_multi_independent";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    // Two indexed vector columns holding *unrelated* vectors: a row that is
+    // highly ranked by one column is usually not ranked by the other, so the
+    // fused candidate set has to be their union.  The regression this guards
+    // is the old intersection narrowing, which returned far fewer rows than
+    // LIMIT (with independent columns, usually one).
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(two_vector_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_vector_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &two_vector_configs(),
+    )
+    .await
+    .unwrap();
+
+    let n = 1000u64;
+    let vec_a = seeded_vectors(n as usize, 21);
+    let vec_b = seeded_vectors(n as usize, 22);
+    let ids: Vec<u64> = (0..n).collect();
+    let batch = make_two_vector_batch(&ids, &vec_a, &vec_b);
+    crate::lakesoul_table::LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch)
+        .await
+        .unwrap();
+    assert_column_index_built(table_name, "vec_a");
+    assert_column_index_built(table_name, "vec_b");
+
+    let query_a = [0.1f32, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, 0.8];
+    let query_b = [0.8f32, 0.7, -0.6, 0.5, 0.4, -0.3, 0.2, 0.1];
+    let qa = query_a
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let qb = query_b
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "select id from \"lakesoul\".default.{table_name} \
+         order by 0.6 * array_distance(vec_a, ARRAY[{qa}]) \
+                + 0.4 * array_distance(vec_b, ARRAY[{qb}]) limit 5"
+    );
+    let truth = brute_force_topk_fused(&vec_a, &vec_b, &query_a, &query_b, 0.6, 0.4, 5);
+
+    // Exact mode: the scan narrows to the candidate union and the Sort above
+    // re-ranks it by the exact weighted distances.
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    use_exact_rerank(&ctx).await;
+    let explain = explain_plan(&ctx, &format!("EXPLAIN VERBOSE {sql}")).await;
+    assert!(explain.contains("vec_a+vec_b"), "{explain}");
+    assert!(
+        explain.contains("SortExec"),
+        "exact mode keeps the sort: {explain}"
+    );
+    let exact_ids = collect_ids(&ctx, &sql).await;
+    assert_eq!(
+        exact_ids.len(),
+        5,
+        "exact fusion must fill LIMIT on independent columns: {exact_ids:?}"
+    );
+    let exact_recall =
+        exact_ids.iter().filter(|id| truth.contains(id)).count() as f64 / 5.0;
+    assert!(
+        exact_recall >= 0.6,
+        "exact fusion recall {exact_recall}, got {exact_ids:?} truth {truth:?}"
+    );
+
+    // Index-only ordering: no distance sort above the scan, so the exec ranks
+    // the union by the stored vectors itself.  It must still return LIMIT
+    // rows and stay close to the exact ranking.
+    let mut session_config = crate::create_lakesoul_session_config().unwrap();
+    let options = LakeSoulVectorSearchConfig {
+        nprobe: 4,
+        rerank: "index".to_string(),
+        ..Default::default()
+    };
+    session_config.options_mut().extensions.insert(options);
+    let index_ctx = crate::create_lakesoul_session_ctx_with_config(
+        client,
+        &default_args(),
+        session_config,
+    )
+    .unwrap();
+    let explain = explain_plan(&index_ctx, &format!("EXPLAIN VERBOSE {sql}")).await;
+    assert!(
+        explain.contains("vec_a+vec_b"),
+        "both columns reach the exec: {explain}"
+    );
+    assert!(explain.contains("order_by=true"), "{explain}");
+    assert!(
+        !explain.contains("SortExec"),
+        "index-only fusion must not sort on the vector columns: {explain}"
+    );
+    let index_ids = collect_ids(&index_ctx, &sql).await;
+    assert_eq!(
+        index_ids.len(),
+        5,
+        "index fusion must fill LIMIT on independent columns: {index_ids:?}"
+    );
+    let index_recall =
+        index_ids.iter().filter(|id| truth.contains(id)).count() as f64 / 5.0;
+    assert!(
+        index_recall >= 0.6,
+        "index fusion recall {index_recall}, got {index_ids:?} truth {truth:?}"
     );
 }
 
