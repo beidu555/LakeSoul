@@ -82,20 +82,26 @@ stable part.
 |---|---|---|---|---|---|---|---|---|---|---|
 | gist | small (64/8) | L2 | 655 | 3168 | 631 | 198 ms | 0.952 | 9.5 s | 18.9 ms | 0.915 |
 | gist | large (256/16) | L2 | 599 | 3624 | 552 | 357 ms | 0.947 | 14.8 s | 19.5 ms | 0.906 |
-| deep | small | IP | 10626 | 213 | 9303 | 23 ms | 0.946 | 0.4 s | 2.7 ms | 0.937 |
-| deep | small | L2 | 2319 | 1078 | 1866 | 112 ms | 0.936 | 1.9 s | 9.2 ms | 0.936 |
-| deep | large | IP | 6205 | 441 | 4402 | 65 ms | 0.949 | 0.8 s | 3.1 ms | 0.938 |
-| deep | large | L2 | 1637 | 1785 | 1111 | 350 ms | 0.930 | 3.3 s | 9.1 ms | 0.939 |
-| glove | small | IP | 8489 | 261 | 7739 | 23 ms | 0.800 | 0.6 s | 3.3 ms | 0.805 |
-| glove | small | L2 | 1867 | 1218 | 1626 | 109 ms | 0.819 | 2.7 s | 10.9 ms | 0.768 |
-| glove | large | IP | 5784 | 462 | 3873 | 44 ms | 0.792 | 1.0 s | 3.3 ms | 0.808 |
-| glove | large | L2 | 1633 | 1417 | 1411 | 267 ms | 0.929 | 4.6 s | 11.0 ms | 0.738 |
+| deep | small | IP | 10775 | 215 | 9140 | 2.6 ms | 0.946 | 0.4 s | 2.8 ms | 0.946 |
+| deep | small | L2 | 10650 | 215 | 9293 | 2.6 ms | 0.942 | 0.4 s | 2.8 ms | 0.941 |
+| deep | large | IP | 6435 | 482 | 4099 | 2.9 ms | 0.949 | 0.7 s | 3.0 ms | 0.928 |
+| deep | large | L2 | 6484 | 546 | 3642 | 2.8 ms | 0.947 | 0.8 s | 2.9 ms | 0.932 |
+| glove | small | IP | 8300 | 261 | 7620 | 3.0 ms | 0.800 | 0.6 s | 3.3 ms | 0.796 |
+| glove | small | L2 | 8091 | 263 | 7683 | 3.0 ms | 0.756 | 0.6 s | 3.3 ms | 0.762 |
+| glove | large | IP | 5467 | 481 | 3692 | 3.4 ms | 0.792 | 1.1 s | 3.4 ms | 0.778 |
+| glove | large | L2 | 5481 | 476 | 3719 | 3.4 ms | 0.732 | 1.0 s | 3.4 ms | 0.728 |
 
 Notes:
 
-- **`rebuild_vector_index()` is the big latency win**: chunked loading leaves many
-  delta runs, and the rebuilt index is 10-30x faster per query (e.g. GIST 198 ms ->
-  19 ms, DeepImage 112 ms -> 9 ms, GloVe 106 ms -> 11 ms) with recall preserved.
+- **Incremental query latency now equals the rebuilt index**: the primary-key-only
+  index fast path used to reject every shard carrying a durable mutation chain,
+  which all delta commits have, so incrementally maintained tables always fell
+  back to the per-bucket reader path. That path is now eligible for
+  candidate-only queries (the loaded shard already applies the mutation masks and
+  no payload is read), and the 10-30x gap disappeared: DeepImage-96 112 -> 2.6 ms
+  (small) / 350 -> 2.8 ms (large), GloVe-200 109 -> 3.0 ms / 267 -> 3.4 ms, with
+  the IP rows improving the same way. `rebuild_vector_index()` is still useful for
+  full retraining and GC but is no longer needed for correctness or latency.
 - **IP incremental maintenance is fixed** (two defects, both repaired):
   1. the two exact re-scoring paths (reader-side uncovered files and the DataFusion
      pending tail) returned a raw inner product while the RaBitQ resolver reports
@@ -105,7 +111,10 @@ Notes:
      per-segment `data_files`, so the `lakesoul-io` reader treated the whole delta
      commit as uncovered and re-scanned it exactly on every query. Delta segments
      now keep their own few file paths, restoring the index-only path.
-  3. the python write path (`build_shard_vector_index`) and the background
+  3. the index-key fast path rejected delta commits because they carry a mutation
+     chain, so incremental tables served every query through the slow reader path
+     (see the latency note above);
+  4. the python write path (`build_shard_vector_index`) and the background
      catch-up worker always appended deltas and never applied the configured
      `rebuild_mode="auto"`/`max_delta_ratio` policy, so the index kept the first
      commit's k-means centroids for all 25 commits and the IP probe order drifted
@@ -113,18 +122,22 @@ Notes:
      indexed file set once any cluster's delta/base ratio passes
      `max_delta_ratio` (default 1.0), the same rule the inline writer already had.
   Before/after (25-commit load, index-only, 200 queries): DeepImage-96 small
-  **0.602 -> 0.946** recall and 112 ms -> 23 ms p50; DeepImage-96 large
-  **0.583 -> 0.949** and 347 ms -> 65 ms; GloVe-200 small **0.013 -> 0.800** and
-  106 ms -> 23 ms; GloVe-200 large **0.013 -> 0.792** and 242 ms -> 63 ms.
-- **Recall after the incremental load is now at rebuild level** (0.79-0.95 vs
-  0.81-0.94 after `rebuild_vector_index()`), so a full rebuild is no longer
-  required for correctness; it still makes queries ~7-25x faster by collapsing
-  the accumulated delta runs into one generation. The auto-rebuild-on-drift adds
-  occasional rebuild work to the write path (upsert p50 rose for the large groups
-  but total load throughput stayed at or above the pre-fix numbers).
+  **0.602 -> 0.946** recall and 112 ms -> 2.6 ms p50; DeepImage-96 large
+  **0.583 -> 0.949** and 347 ms -> 2.9 ms; GloVe-200 small **0.013 -> 0.800** and
+  106 ms -> 3.0 ms; GloVe-200 large **0.013 -> 0.792** and 242 ms -> 3.4 ms.
+- **Recall after the incremental load now matches the rebuilt index in every
+  group** (0.732-0.949 vs 0.728-0.946 rebuilt; GloVe-200 large IP 0.792 vs 0.778),
+  so a full rebuild is no longer required for correctness. The remaining
+  0.73-0.80 recall of the GloVe-200 groups is the `nprobe=16`/`nlist=256`
+  ANN ceiling for this dataset, not an incremental-maintenance artifact: the
+  rebuilt index measures the same. The auto-rebuild-on-drift adds occasional
+  rebuild work to the write path (upsert p50 rose for the large groups but total
+  load throughput stayed at or above the pre-fix numbers).
 - `search_after_load` now waits `--settle-seconds` (default 5 s) for the asynchronous
   automatic index maintenance before measuring, so the number reflects the
   maintained index rather than an in-flight one.
-- Parameter effects: larger `nlist` (256 vs 64) lowers upsert throughput
-  (552-1430 vs 631-1876 rows/s) and raises search latency after load, without a
-  consistent recall gain at the tested `nprobe` values.
+- Parameter effects: larger `nlist` (256 vs 64) lowers upsert throughput for the
+  per-shard rebuild/delta work and does not raise the query latency any more now
+  that the fast path serves both index shapes; recall at the tested `nprobe`
+  values depends on the dataset geometry (DeepImage-96 0.94-0.95, GloVe-200
+  0.73-0.80) rather than on the maintenance path.

@@ -1,56 +1,56 @@
 {
   "dataset": "deep",
-  "group": "small",
-  "nlist": 64,
-  "nprobe": 8,
+  "group": "large",
+  "nlist": 256,
+  "nprobe": 16,
   "base_size": 50000,
   "batch": 2000,
   "rounds": 5,
   "dim": 96,
-  "metric": "L2",
+  "metric": "IP",
   "filesystem": "local",
-  "create_table_ms": 3.2,
+  "create_table_ms": 1.2,
   "load": {
     "chunks": 25,
-    "total_ms": 21558.4,
-    "p50_ms": 853.5,
-    "p95_ms": 983.5,
-    "rows_per_s": 2319.3
+    "total_ms": 7770.2,
+    "p50_ms": 310.4,
+    "p95_ms": 410.5,
+    "rows_per_s": 6434.9
   },
   "search_after_load": {
     "queries": 200,
-    "p50_ms": 112.01,
-    "p95_ms": 125.67,
-    "qps": 8.65,
-    "recall_at_10": 0.936
+    "p50_ms": 2.88,
+    "p95_ms": 3.05,
+    "qps": 262.19,
+    "recall_at_10": 0.949
   },
   "upsert": {
     "rounds": 5,
     "batch": 2000,
-    "p50_ms": 1077.7,
-    "p95_ms": 1091.2,
-    "total_ms": 5359.1,
-    "rows_per_s": 1866.0
+    "p50_ms": 482.4,
+    "p95_ms": 541.2,
+    "total_ms": 2439.5,
+    "rows_per_s": 4099.2
   },
   "search_after_upserts": {
     "queries": 200,
-    "p50_ms": 127.8,
-    "p95_ms": 137.98,
-    "qps": 7.67,
-    "recall_at_10": 0.923
+    "p50_ms": 2.92,
+    "p95_ms": 3.11,
+    "qps": 243.95,
+    "recall_at_10": 0.928
   },
   "rebuild": {
-    "elapsed_ms": 1898.6,
+    "elapsed_ms": 738.5,
     "summary": {
       "status": "ok",
-      "table_name": "ann_bench_deep_small_l2",
+      "table_name": "ann_bench_deep_large_ip",
       "columns": [
         "vec"
       ],
       "results": [
         {
           "status": "ok",
-          "table_name": "ann_bench_deep_small_l2",
+          "table_name": "ann_bench_deep_large_ip",
           "partitions_total": 1,
           "partitions_processed": 1,
           "details": [
@@ -58,7 +58,7 @@
               "status": "ok",
               "shards_total": 4,
               "shards_succeeded": 4,
-              "table_path": "/tmp/lakesoul-ann-bench/deep-small-L2-1795880567",
+              "table_path": "/tmp/lakesoul-ann-bench/deep-large-IP-1795918319",
               "partition_desc": "-5",
               "vector_column": "vec"
             }
@@ -70,10 +70,10 @@
   },
   "search_after_rebuild": {
     "queries": 200,
-    "p50_ms": 9.15,
-    "p95_ms": 9.51,
-    "qps": 102.88,
-    "recall_at_10": 0.936
+    "p50_ms": 2.95,
+    "p95_ms": 4.22,
+    "qps": 324.53,
+    "recall_at_10": 0.928
   },
   "cleaned": true
 }

@@ -1,56 +1,56 @@
 {
   "dataset": "deep",
-  "group": "large",
-  "nlist": 256,
-  "nprobe": 16,
+  "group": "small",
+  "nlist": 64,
+  "nprobe": 8,
   "base_size": 50000,
   "batch": 2000,
   "rounds": 5,
   "dim": 96,
-  "metric": "L2",
+  "metric": "IP",
   "filesystem": "local",
-  "create_table_ms": 2.0,
+  "create_table_ms": 1.7,
   "load": {
     "chunks": 25,
-    "total_ms": 30550.1,
-    "p50_ms": 1235.3,
-    "p95_ms": 1586.7,
-    "rows_per_s": 1636.7
+    "total_ms": 4640.3,
+    "p50_ms": 172.6,
+    "p95_ms": 276.1,
+    "rows_per_s": 10775.3
   },
   "search_after_load": {
     "queries": 200,
-    "p50_ms": 350.16,
-    "p95_ms": 364.09,
-    "qps": 2.83,
-    "recall_at_10": 0.93
+    "p50_ms": 2.63,
+    "p95_ms": 2.75,
+    "qps": 326.21,
+    "recall_at_10": 0.946
   },
   "upsert": {
     "rounds": 5,
     "batch": 2000,
-    "p50_ms": 1785.4,
-    "p95_ms": 1866.0,
-    "total_ms": 8998.8,
-    "rows_per_s": 1111.3
+    "p50_ms": 215.4,
+    "p95_ms": 234.2,
+    "total_ms": 1094.1,
+    "rows_per_s": 9140.0
   },
   "search_after_upserts": {
     "queries": 200,
-    "p50_ms": 424.52,
-    "p95_ms": 442.93,
-    "qps": 2.33,
-    "recall_at_10": 0.926
+    "p50_ms": 2.8,
+    "p95_ms": 3.55,
+    "qps": 291.93,
+    "recall_at_10": 0.946
   },
   "rebuild": {
-    "elapsed_ms": 3257.6,
+    "elapsed_ms": 411.4,
     "summary": {
       "status": "ok",
-      "table_name": "ann_bench_deep_large_l2",
+      "table_name": "ann_bench_deep_small_ip",
       "columns": [
         "vec"
       ],
       "results": [
         {
           "status": "ok",
-          "table_name": "ann_bench_deep_large_l2",
+          "table_name": "ann_bench_deep_small_ip",
           "partitions_total": 1,
           "partitions_processed": 1,
           "details": [
@@ -58,7 +58,7 @@
               "status": "ok",
               "shards_total": 4,
               "shards_succeeded": 4,
-              "table_path": "/tmp/lakesoul-ann-bench/deep-large-L2-1795880651",
+              "table_path": "/tmp/lakesoul-ann-bench/deep-small-IP-1795918303",
               "partition_desc": "-5",
               "vector_column": "vec"
             }
@@ -70,10 +70,10 @@
   },
   "search_after_rebuild": {
     "queries": 200,
-    "p50_ms": 9.14,
-    "p95_ms": 9.55,
-    "qps": 97.6,
-    "recall_at_10": 0.939
+    "p50_ms": 2.8,
+    "p95_ms": 2.96,
+    "qps": 353.1,
+    "recall_at_10": 0.946
   },
   "cleaned": true
 }
