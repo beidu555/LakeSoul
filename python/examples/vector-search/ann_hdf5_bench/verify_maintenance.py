@@ -919,6 +919,161 @@ check("L8 native scan candidates recover the ANN top-k",
       f"{len(set(item[0] for item in ordered) & set(search_ids))}/10")
 drop(name); shutil.rmtree(root, ignore_errors=True)
 
+# ---------------- M. maintenance APIs, write races and option validation ----------------
+dim, n = 16, 800
+base = unit(n, dim)
+q = unit(1, dim)[0]
+name = "verify_maint_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema = schema_vec([("vec", dim)])
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(batch(list(range(n)), {"vec": base}, schema))
+time.sleep(4)
+t.rebuild_vector_index()
+baseline_ids = ids_for(t, q, column="vec", top_k=10, rerank="index", nprobe=16)
+t.drop_vector_index(keep_declaration=False)
+check("M1 dropping the index removes the declaration", "vec" not in t.vector_index_columns,
+      str(t.vector_index_columns))
+t.declare_vector_index([{"column": "vec", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+t.rebuild_vector_index()
+check("M2 declare + rebuild restores search", len(set(baseline_ids) & set(ids_for(t, q, column="vec", top_k=10, rerank="index", nprobe=16))) >= 8)
+before_dry = ids_for(t, q, column="vec", top_k=5, rerank="index", nprobe=16)
+t.drop_vector_index(dry_run=True)
+check("M3 dry-run drop keeps the index", ids_for(t, q, column="vec", top_k=5, rerank="index", nprobe=16) == before_dry)
+t.drop_vector_index(keep_declaration=True)
+sweep = t.gc_dropped_vector_index_objects()
+check("M4 gc of dropped index objects returns a report", isinstance(sweep, dict), str(sorted(sweep)[:3]))
+t.recreate_vector_index(column="vec", dim=dim, nlist=16, metric="IP", total_bits=7)
+check("M5 recreate_vector_index restores search", len(set(baseline_ids) & set(ids_for(t, q, column="vec", top_k=10, rerank="index", nprobe=16))) >= 8)
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# Partition-scoped rebuild.
+dim, n = 16, 1600
+base = unit(n, dim)
+q = unit(1, dim)[0]
+name = "verify_maint_part_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema_p = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("grp", pa.string(), nullable=False),
+                      pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), nullable=False)])
+t = cat.create_table(name, path=str(root), schema=schema_p, primary_keys=["id"], partition_by=["grp"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+rows = [{"id": i, "grp": f"p{i % 2}", "vec": base[i]} for i in range(n)]
+for start in range(0, n, 800):
+    chunk = rows[start:start + 800]
+    t.write_arrow(pa.record_batch([pa.array([r["id"] for r in chunk]), pa.array([r["grp"] for r in chunk]),
+                                   pa.array([r["vec"] for r in chunk], type=schema_p.field("vec").type)], schema=schema_p))
+time.sleep(5)
+t.rebuild_vector_index()
+part_report = t.build_vector_index(partitions={"grp": "p0"})
+check("M6 partition-scoped build returns a report", isinstance(part_report, dict), str(sorted(part_report)[:3]))
+truth_part = set(np.argsort(-(base @ q))[:10].tolist())
+check("M7 partition-scoped rebuild keeps search",
+      len(truth_part & set(ids_for(t, q, column="vec", top_k=10, rerank="index", nprobe=16))) >= 8)
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# Immediate index search right after an upsert must never serve a stale answer
+# silently: it either includes the new nearest row or fails clearly.
+dim, n = 16, 1000
+base = unit(n, dim)
+schema = schema_vec([("vec", dim)])
+name = "verify_race_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(batch(list(range(n)), {"vec": base}, schema))
+time.sleep(4)
+t.rebuild_vector_index()
+missed = []
+stale_errors = []
+for round_id in range(5):
+    newv = unit(1, dim)[0]
+    t.write_arrow(batch([round_id], {"vec": np.array([newv], dtype=np.float32)}, schema))
+    try:
+        got = ids_for(t, newv, column="vec", top_k=1, rerank="index", nprobe=16)
+        if got != [round_id]:
+            missed.append((round_id, got))
+    except Exception as error:  # noqa: BLE001
+        stale_errors.append(str(error)[:60])
+check("M8 immediate index search never returns a wrong neighbour", not missed, str(missed[:2]))
+check("M9 immediate index search failures are clear", not stale_errors
+      or all("unavailable" in e for e in stale_errors), str(stale_errors[:2]))
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# Multiple vector columns, mixed metrics.
+dim, n = 16, 600
+v1 = unit(n, dim)
+v2 = unit(n, dim)
+v3 = unit(n, dim)
+q = unit(1, dim)[0]
+schema3 = pa.schema([pa.field("id", pa.int64(), nullable=False),
+                     pa.field("v1", pa.list_(pa.field("item", pa.float32()), dim), nullable=False),
+                     pa.field("v2", pa.list_(pa.field("item", pa.float32()), dim), nullable=False),
+                     pa.field("v3", pa.list_(pa.field("item", pa.float32()), dim), nullable=False)])
+name = "verify_multi3_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+t = cat.create_table(name, path=str(root), schema=schema3, primary_keys=["id"],
+                     vector_index=[{"column": "v1", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"},
+                                   {"column": "v2", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "L2"},
+                                   {"column": "v3", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(pa.record_batch([pa.array(list(range(n))), pa.array(v1.tolist(), type=schema3.field("v1").type),
+                               pa.array(v2.tolist(), type=schema3.field("v2").type),
+                               pa.array(v3.tolist(), type=schema3.field("v3").type)], schema=schema3))
+time.sleep(5)
+t.rebuild_vector_index()
+try:
+    ids_for(t, q, top_k=5)
+    check("M10 several vector columns require an explicit column", False, "no error")
+except ValueError as error:
+    check("M10 several vector columns require an explicit column", "column" in str(error).lower(), str(error)[:80])
+for col, vectors, metric in (("v1", v1, "IP"), ("v2", v2, "L2"), ("v3", v3, "IP")):
+    got = set(ids_for(t, q, column=col, top_k=10, rerank="index", nprobe=16))
+    expected = set(np.argsort(-(vectors @ q))[:10].tolist()) if metric == "IP" else set(np.argsort(np.linalg.norm(vectors - q, axis=1))[:10].tolist())
+    check(f"M11 mixed-metric column {col} search", len(got & expected) >= 7, f"{len(got & expected)}/10")
+qcsv = ", ".join(str(float(x)) for x in q)
+with cat.session(reuse=False) as fusion_session:
+    fused = fusion_session.sql(
+        f'SELECT id FROM "lakesoul"."default"."{name}" '
+        f'ORDER BY 0.5 * inner_product(v1, ARRAY[{qcsv}]) + 0.5 * inner_product(v3, ARRAY[{qcsv}]) DESC LIMIT 10'
+    ).column("id").to_pylist()
+check("M12 fusion across two of three columns fills LIMIT", len(fused) == 10, str(len(fused)))
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# Search option validation.
+dim, n = 8, 120
+base = unit(n, dim)
+q = unit(1, dim)[0]
+schema = schema_vec([("vec", dim)])
+name = "verify_opts_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 4, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(batch(list(range(n)), {"vec": base}, schema))
+time.sleep(4)
+t.rebuild_vector_index()
+option_checks = [
+    ("M13 float top_k rejected", lambda: ids_for(t, q, column="vec", top_k=2.5), TypeError),
+    ("M14 string top_k rejected", lambda: ids_for(t, q, column="vec", top_k="3"), TypeError),
+    ("M15 negative nprobe rejected", lambda: ids_for(t, q, column="vec", top_k=3, nprobe=-1), ValueError),
+    ("M16 zero exact_overfetch rejected", lambda: ids_for(t, q, column="vec", top_k=3, exact_overfetch=0), ValueError),
+    ("M17 unknown session option rejected", lambda: shared_session().set_vector_search(nonsense=1), ValueError),
+    ("M18 string session nprobe rejected", lambda: shared_session().set_vector_search(nprobe="16"), TypeError),
+]
+for label, fn, exc in option_checks:
+    try:
+        fn()
+        check(label, False, "no error")
+    except exc:  # noqa: PERF203 - one check per option
+        check(label, True)
+    except Exception as error:  # noqa: BLE001
+        check(label, False, f"wrong exception {type(error).__name__}: {error}"[:100])
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
 if _SESSION is not None:
     _SESSION.close()
 shutil.rmtree("lakesoul_cache_dir", ignore_errors=True)

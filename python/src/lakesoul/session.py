@@ -260,6 +260,14 @@ class LakeSoulSession:
             raise ValueError(
                 f"vector_search rerank must be 'exact' or 'index', got {rerank!r}"
             )
+        for key in ("nprobe", "exact_overfetch", "parallelism"):
+            value = options.get(key)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"vector_search.{key} must be an integer, got {value!r}")
+            if key != "parallelism" and value < 1:
+                raise ValueError(f"vector_search.{key} must be >= 1, got {value}")
 
     # -- query surface --------------------------------------------------------
 

@@ -47,6 +47,16 @@ TEXT_SEARCH_SCORE_COLUMN = "__lakesoul_text_score"
 #: Reserved output column carrying the per-row index distance when the scan
 #: requests ``vector_search_order_by=true``.
 VECTOR_DISTANCE_COLUMN = "__lakesoul_vector_distance"
+
+
+def _validate_int_option(name: str, value: Any, *, minimum: int | None = None) -> None:
+    """Reject non-integer / out-of-range integer search options early."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {value!r}")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
 PhysicalFormat = Literal["parquet", "vortex", "vortex-compact"]
 #: Table properties that tune the Vortex layout of the columns declared in
 #: ``vector_index_columns``.  Other columns keep the Vortex writer defaults.
@@ -1037,6 +1047,7 @@ class LakeSoulTable:
         resolved_metric = (
             "IP" if str(resolved_metric).upper() in ("IP", "INNERPRODUCT") else "L2"
         )
+        _validate_int_option("top_k", top_k, minimum=1)
         if int(top_k) < 1:
             raise ValueError("top_k must be >= 1")
         values = [float(value) for value in query]
@@ -1217,6 +1228,8 @@ class LakeSoulTable:
             options: dict[str, object] = {}
             if rerank != "auto":
                 options["rerank"] = rerank
+            _validate_int_option("nprobe", nprobe, minimum=1)
+            _validate_int_option("exact_overfetch", exact_overfetch, minimum=1)
             if nprobe is not None:
                 options["nprobe"] = int(nprobe)
             if exact_overfetch is not None:
@@ -1343,6 +1356,10 @@ class LakeSoulTable:
         if queries is None or len(queries) == 0:
             return BatchSearchResult(ids=[])
         values = [[float(value) for value in query] for query in queries]
+        _validate_int_option("top_k", top_k, minimum=1)
+        _validate_int_option("nprobe", nprobe, minimum=1)
+        _validate_int_option("exact_overfetch", exact_overfetch, minimum=1)
+        _validate_int_option("parallelism", parallelism, minimum=1)
         if any(not math.isfinite(value) for query in values for value in query):
             raise ValueError("query vectors must contain only finite numbers")
         dimensions = {len(query) for query in values}

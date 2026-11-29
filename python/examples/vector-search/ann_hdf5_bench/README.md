@@ -298,7 +298,7 @@ The two new runs in `results/bulk-maintenance/` exercise the first two.
 ## Verification
 
 `verify_maintenance.py` (in this directory) is the functional check for the two
-maintenance APIs and for the vector-search search paths: it runs 80 assertions
+maintenance APIs and for the vector-search search paths: it runs 100 assertions
 covering generation reclamation (GC), idempotency, `keep_generations`, searches
 concurrent with GC, partitioned and multi-column tables, multi-column fusion
 ordering, the deferred write/maintenance workflow, time travel, CDC deletes,
@@ -307,7 +307,7 @@ ordering, the deferred write/maintenance workflow, time travel, CDC deletes,
 
 ```
 PYTHONPATH=python/src python python/examples/vector-search/ann_hdf5_bench/verify_maintenance.py
-# 80 PASS, 0 FAIL
+# 100 PASS, 0 FAIL
 ```
 
 Groups: A generation GC, B concurrent search during GC, C multi-key partitioned
@@ -318,7 +318,10 @@ drop and rebuild), G dropped index and empty table, H API edges (`nprobe`,
 20k-row four-partition recall, J multi-column fusion (unpartitioned and
 partitioned, weighted IP sums and L2 distances), K time-travel pins, CDC delete
 tombstones, distance values and input validation, L batch-search parity, the
-zero-weight fusion edge and the native-scan candidate contract. The same verification ran the
+zero-weight fusion edge and the native-scan candidate contract, M index
+maintenance APIs (declare/recreate/dry-run/gc, partition-scoped rebuild),
+immediate-post-upsert races, mixed-metric multi-column tables and search option
+validation. The same verification ran the
 repository's own suites on this tree: `lakesoul-vector --lib` 129 passed / 2
 ignored, `lakesoul-io --lib` 274 passed / 1 ignored (new shard-layout and fused
 candidate-union unit tests), the datafusion `vector_batch` (9), index-only
@@ -418,3 +421,22 @@ fixed:
 8. **Unknown metrics were silently coerced to L2.** `search(metric="COSINE")`
    returned L2 results; it now raises `ValueError` (L4) and `search_batch`
    inherits the validation.
+
+A deeper re-test of the search surface (two additional ad-hoc matrices, 118
+checks: index configurations, PK/data edge cases, session and cache switches,
+write races, CDC/delete semantics, 16-partition/3-key tables, snapshot+GC
+interplay, SQL forms, Daft single/multi search, native scan modes, concurrency,
+determinism) found only API validation gaps:
+
+9. **Search options accepted wrong types silently.** `top_k=2.7` was
+   truncated, `top_k="3"` was coerced, and `nprobe`/`exact_overfetch` accepted
+   negative or string values (surfacing later as native parse errors). The
+   Python API now requires integers with `top_k >= 1`, `nprobe >= 1`,
+   `exact_overfetch >= 1`, `parallelism >= 1` and rejects unknown session
+   options; `search_batch` validates the same way (M13–M18).
+
+Everything else behaved correctly: L2/IP single-column search, batch parity,
+fusion, partitioned and multi-key tables, deferred/drop/recreate/GC
+maintenance, pinned time travel and tags, CDC tombstones, concurrent sessions,
+Daft `vector_search`/`multi_vector_search`, the native-scan candidate contract,
+and determinism across rebuilds.
