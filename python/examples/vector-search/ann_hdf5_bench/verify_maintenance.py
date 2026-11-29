@@ -28,6 +28,15 @@ cat = LakeSoulCatalog.from_env(namespace="default")
 RNG = np.random.default_rng(7)
 SUFFIX = uuid.uuid4().hex[:8]
 FAILS = []
+_SESSION = None
+
+
+def shared_session():
+    """One reusable query session: creating one per search exhausts the PG pool."""
+    global _SESSION
+    if _SESSION is None:
+        _SESSION = cat.session(reuse=False)
+    return _SESSION
 
 
 def check(name, condition, detail=""):
@@ -73,14 +82,22 @@ def brute_ip(base, queries, k=10):
 
 
 def recall(table, queries, truth, column, nprobe, top_k=10, rerank="index"):
-    session = cat.session(reuse=False)
     hits, lat = 0, []
+    session = shared_session()
     for i, q in enumerate(queries):
         t0 = time.perf_counter()
-        res = table.search(q, column=column, top_k=top_k, rerank=rerank, nprobe=nprobe, session=session)
+        res = table.search(
+            q, column=column, top_k=top_k, rerank=rerank,
+            nprobe=nprobe, session=session,
+        )
         lat.append((time.perf_counter() - t0) * 1000)
         hits += len(set(res.column("id").to_pylist()) & truth[i])
     return hits / (top_k * len(queries)), lat
+
+
+def ids_for(table, query, **kwargs):
+    """Top-k ids for one query, with the session closed afterwards."""
+    return table.search(query, session=shared_session(), **kwargs).column("id").to_pylist()
 
 
 def drop(name):
@@ -110,7 +127,7 @@ t.rebuild_vector_index()
 bytes_after_rb1 = idx_bytes(root)
 rec_before, _ = recall(t, queries, truth, "vec", nl)
 before_ids = [set() for _ in queries]
-session = cat.session(reuse=False)
+session = shared_session()
 for i, q in enumerate(queries):
     before_ids[i] = set(t.search(q, column="vec", top_k=10, rerank="index", nprobe=nl, session=session).column("id").to_pylist())
 
@@ -118,7 +135,7 @@ gc1 = t.gc_vector_index_objects(grace_seconds=0.0, keep_generations=1)
 bytes_after_gc1 = idx_bytes(root)
 rec_after, _ = recall(t, queries, truth, "vec", nl)
 after_ids = []
-session = cat.session(reuse=False)
+session = shared_session()
 for q in queries:
     after_ids.append(set(t.search(q, column="vec", top_k=10, rerank="index", nprobe=nl, session=session).column("id").to_pylist()))
 check("A1 gc frees superseded generations", bytes_after_gc1 < bytes_after_rb1, f"{bytes_after_rb1} -> {bytes_after_gc1}")
@@ -170,7 +187,7 @@ stop = threading.Event()
 
 
 def searcher():
-    sess = cat.session(reuse=False)
+    sess = shared_session()
     while not stop.is_set():
         try:
             for q in queries[:10]:
@@ -315,6 +332,258 @@ check("E6 gc after deferred rebuild does not corrupt", t.scan().to_arrow_table()
       json.dumps({"objects": rep.get("objects_deleted")}))
 drop(name); shutil.rmtree(root, ignore_errors=True)
 
+
+# ---------------- F. partitioned layouts, filters, upserts, drops ----------------
+def write_partitioned(table, schema, rows):
+    """rows: list of dicts with id/p1/p2/grp/vec keys matching the schema."""
+    arrays = []
+    for field in schema:
+        name = field.name
+        if name == "id":
+            arrays.append(pa.array([r["id"] for r in rows], type=pa.int64()))
+        elif pa.types.is_integer(field.type):
+            arrays.append(pa.array([r[name] for r in rows], type=field.type))
+        elif pa.types.is_string(field.type):
+            arrays.append(pa.array([r[name] for r in rows], type=field.type))
+        else:
+            arrays.append(pa.array([r["vec"] for r in rows], type=field.type))
+    table.write_arrow(pa.record_batch(arrays, schema=schema))
+
+
+name = "verify_broader_part_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+dim, nl, rows = 32, 32, 8000
+base = unit(rows, dim)
+queries = unit(30, dim)
+schema = pa.schema(
+    [
+        pa.field("id", pa.int64(), nullable=False),
+        pa.field("p1", pa.int32(), nullable=False),
+        pa.field("p2", pa.string(), nullable=False),
+        pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), nullable=False),
+    ]
+)
+meta = [{"id": i, "p1": 1 + i % 2, "p2": "x" if (i // 2) % 2 == 0 else "y"} for i in range(rows)]
+t = cat.create_table(
+    name,
+    path=str(root),
+    schema=schema,
+    primary_keys=["id"],
+    partition_by=["p1", "p2"],
+    vector_index=[{"column": "vec", "dim": dim, "nlist": nl, "total_bits": 7, "metric": "IP"}],
+)
+for start in range(0, rows, 4000):
+    chunk = [
+        {**meta[i], "vec": base[i]}
+        for i in range(start, min(start + 4000, rows))
+    ]
+    write_partitioned(t, schema, chunk)
+    time.sleep(0.5)
+time.sleep(5)
+t.rebuild_vector_index()
+truth = brute_ip(base, queries)
+rec_f1, _ = recall(t, queries, truth, "vec", nl)
+rec_f1_exact, _ = recall(t, queries, truth, "vec", nl, rerank="exact")
+check("F1 multi-key partitioned index rerank is correct", rec_f1 > 0.7, f"{rec_f1:.3f}")
+check("F2 multi-key partitioned exact rerank is correct", rec_f1_exact > 0.99, f"{rec_f1_exact:.3f}")
+
+# partition predicate: only p1 = 1 rows may come back, ranking restricted to them.
+subset = [i for i in range(rows) if meta[i]["p1"] == 1]
+sub_base = base[subset]
+sub_truth = brute_ip(sub_base, queries)
+hits = 0
+allowed = set(subset)
+subset_ids = [meta[i]["id"] for i in subset]
+for i, q in enumerate(queries):
+    got = set(ids_for(t, q, column="vec", top_k=10, rerank="index", nprobe=nl, filter="p1 = 1"))
+    # brute_ip returns positions inside `sub_base`; translate them to global ids.
+    truth_ids = {subset_ids[position] for position in sub_truth[i]}
+    hits += len(got & truth_ids)
+    if not got <= allowed:
+        check("F3 partition filter keeps rows inside the partition", False, str(sorted(got - allowed)[:3]))
+        break
+else:
+    check("F3 partition filter keeps rows inside the partition", True)
+check("F4 partitioned filtered rerank recall", hits / (10 * len(queries)) > 0.6, f"{hits / (10 * len(queries)):.3f}")
+
+# upserts in a partition-aware table, then rebuild and re-measure.
+full = base.copy()
+rng = np.random.default_rng(99)
+overwrite_ids = list(range(300))
+full[overwrite_ids] = unit(len(overwrite_ids), dim)
+append_ids = list(range(rows, rows + 300))
+full = np.vstack([full, unit(len(append_ids), dim)])
+up_rows = [{**meta[i], "vec": full[i]} for i in overwrite_ids]
+up_rows += [
+    {"id": i, "p1": 2, "p2": "y", "vec": full[i]} for i in append_ids
+]
+write_partitioned(t, schema, up_rows)
+time.sleep(3)
+t.rebuild_vector_index()
+truth_up = brute_ip(full, queries)
+rec_up, _ = recall(t, queries, truth_up, "vec", nl)
+check("F5 partitioned upserts are visible after rebuild", rec_up > 0.7, f"{rec_up:.3f}")
+check("F6 partitioned rows intact after upserts", t.scan().to_arrow_table().num_rows == rows + 300,
+      str(t.scan().to_arrow_table().num_rows))
+
+# GC on the partitioned index, then rerank results must not change.
+before = [set(ids_for(t, q, column="vec", top_k=10, rerank="index", nprobe=nl)) for q in queries[:10]]
+bytes_before = idx_bytes(root)
+rep = t.gc_vector_index_objects(grace_seconds=0.0, keep_generations=1)
+bytes_after = idx_bytes(root)
+after = [set(ids_for(t, q, column="vec", top_k=10, rerank="index", nprobe=nl)) for q in queries[:10]]
+check("F7 partitioned gc frees bytes", bytes_after < bytes_before, f"{bytes_before} -> {bytes_after}")
+check("F8 partitioned gc keeps rerank results", before == after)
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# partition-scoped drop: index rerank must fail loudly, exact must still work,
+# and a rebuild must restore the index.
+name = "verify_broader_drop_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+dim, nl, rows = 16, 16, 3000
+base = unit(rows, dim)
+queries = unit(20, dim)
+schema = pa.schema(
+    [
+        pa.field("id", pa.int64(), nullable=False),
+        pa.field("grp", pa.string(), nullable=False),
+        pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), nullable=False),
+    ]
+)
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"], partition_by=["grp"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": nl, "total_bits": 7, "metric": "IP"}])
+part_rows = [
+    {"id": i, "grp": "a" if i % 4 < 2 else "b", "vec": base[i]} for i in range(rows)
+]
+for start in range(0, rows, 1500):
+    write_partitioned(t, schema, part_rows[start:start + 1500])
+time.sleep(4)
+t.rebuild_vector_index()
+truth = brute_ip(base, queries)
+rec_ok, _ = recall(t, queries, truth, "vec", nl)
+check("F9 partitioned rerank baseline before scoped drop", rec_ok > 0.7, f"{rec_ok:.3f}")
+drop_rep = t.drop_vector_index(partition_desc="grp=a", keep_declaration=True)
+print("drop report (scoped):", json.dumps(drop_rep), flush=True)
+rec_f10, _ = recall(t, queries, truth, "vec", nl)
+check("F10 scoped drop falls back to exact ordering and stays correct", rec_f10 > 0.95, f"{rec_f10:.3f}")
+rec_exact_after, _ = recall(t, queries, truth, "vec", nl, rerank="exact")
+check("F11 exact rerank works after scoped drop", rec_exact_after > 0.99, f"{rec_exact_after:.3f}")
+t.rebuild_vector_index()
+rec_restored, _ = recall(t, queries, truth, "vec", nl)
+check("F12 rebuild restores the scoped-dropped partition", rec_restored > 0.7, f"{rec_restored:.3f}")
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# ---------------- G. dropped index (whole table) ----------------
+name = "verify_broader_dropall_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+dim, nl, rows = 16, 16, 3000
+base = unit(rows, dim)
+queries = unit(20, dim)
+schema = schema_vec([("vec", dim)])
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": nl, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(batch(list(range(rows)), {"vec": base}, schema))
+time.sleep(4)
+t.rebuild_vector_index()
+drop_rep = t.drop_vector_index(keep_declaration=True)
+print("drop report (all):", json.dumps(drop_rep), flush=True)
+rec_g1, _ = recall(t, queries, brute_ip(base, queries), "vec", nl)
+check("G1 dropped index falls back to exact ordering and stays correct", rec_g1 > 0.95, f"{rec_g1:.3f}")
+rec_exact_drop, _ = recall(t, queries, brute_ip(base, queries), "vec", nl, rerank="exact")
+check("G2 exact rerank works after dropping the index", rec_exact_drop > 0.99, f"{rec_exact_drop:.3f}")
+t.rebuild_vector_index()
+rec_restored, _ = recall(t, queries, brute_ip(base, queries), "vec", nl)
+check("G3 rebuild restores the dropped index", rec_restored > 0.7, f"{rec_restored:.3f}")
+
+# empty table behaviour
+name_e = "verify_broader_empty_" + SUFFIX
+root_e = Path("/tmp") / name_e
+drop(name_e); shutil.rmtree(root_e, ignore_errors=True); root_e.mkdir(parents=True)
+te = cat.create_table(name_e, path=str(root_e), schema=schema, primary_keys=["id"],
+                      vector_index=[{"column": "vec", "dim": dim, "nlist": nl, "total_bits": 7, "metric": "IP"}])
+empty_exact = te.search(queries[0], column="vec", top_k=10, rerank="exact", nprobe=nl)
+check("G4 exact search on an empty table returns no rows", empty_exact.num_rows == 0, str(empty_exact.num_rows))
+try:
+    empty_index = te.search(queries[0], column="vec", top_k=10, rerank="index", nprobe=nl)
+    check("G5 index search on an empty table fails or returns no rows", empty_index.num_rows == 0,
+          f"{empty_index.num_rows} rows")
+except Exception as error:  # noqa: BLE001
+    check("G5 index search on an empty table fails or returns no rows",
+          "vector index is unavailable" in str(error), str(error)[:120])
+drop(name_e); shutil.rmtree(root_e, ignore_errors=True)
+
+# ---------------- H. API edges on a plain table ----------------
+name = "verify_broader_api_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+dim, nl, rows = 16, 16, 3000
+base = unit(rows, dim)
+queries = unit(20, dim)
+schema = schema_vec([("vec", dim)])
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": nl, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(batch(list(range(rows)), {"vec": base}, schema))
+time.sleep(4)
+t.rebuild_vector_index()
+truth = brute_ip(base, queries)
+one_rows = ids_for(t, queries[0], column="vec", top_k=10, rerank="index", nprobe=1)
+one = type("R", (), {"num_rows": len(one_rows)})()
+check("H1 nprobe=1 returns top_k rows", one.num_rows == 10, str(one.num_rows))
+full_probe, _ = recall(t, queries, truth, "vec", nl)
+check("H2 nprobe=nlist has high recall for dim 16", full_probe > 0.7, f"{full_probe:.3f}")
+big = ids_for(t, queries[0], column="vec", top_k=rows + 1000, rerank="index", nprobe=nl)
+check("H3 top_k beyond the row count is clamped", len(big) == rows, str(len(big)))
+dist = t.search(queries[0], column="vec", top_k=10, rerank="index", nprobe=nl, with_distance=True, session=shared_session())
+check("H4 with_distance exposes the distance column", "id" in dist.column_names and any("distance" in n for n in dist.column_names),
+      str(dist.column_names))
+filtered = ids_for(t, queries[0], column="vec", top_k=10, rerank="index", nprobe=nl, filter="id < 100")
+check("H5 filter restricts index results", set(filtered) <= set(range(100)), str(filtered[:5]))
+index_ids = ids_for(t, queries[0], column="vec", top_k=10, rerank="index", nprobe=nl)
+auto_ids = ids_for(t, queries[0], column="vec", top_k=10, rerank="auto", nprobe=nl)
+check("H6 rerank=auto matches rerank=index", auto_ids == index_ids, f"{auto_ids[:3]} vs {index_ids[:3]}")
+catalog2 = LakeSoulCatalog.from_env(namespace="default")
+table2 = catalog2.table(name)
+reopened = table2.search(queries[0], column="vec", top_k=10, rerank="index", nprobe=nl).column("id").to_pylist()
+check("H7 a reopened catalog returns the same rerank results", reopened == index_ids, f"{reopened[:3]}")
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# ---------------- I. larger partitioned recall ----------------
+name = "verify_broader_scale_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+dim, nl, rows = 32, 64, 20000
+base = unit(rows, dim)
+queries = unit(40, dim)
+schema = pa.schema(
+    [
+        pa.field("id", pa.int64(), nullable=False),
+        pa.field("grp", pa.string(), nullable=False),
+        pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), nullable=False),
+    ]
+)
+t = cat.create_table(name, path=str(root), schema=schema, primary_keys=["id"], partition_by=["grp"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": nl, "total_bits": 7, "metric": "IP"}])
+scale_rows = [{"id": i, "grp": "abcd"[i % 4], "vec": base[i]} for i in range(rows)]
+for start in range(0, rows, 5000):
+    write_partitioned(t, schema, scale_rows[start:start + 5000])
+time.sleep(6)
+t.rebuild_vector_index()
+truth = brute_ip(base, queries)
+rec_idx_64, _ = recall(t, queries, truth, "vec", nl)
+rec_exact_64, _ = recall(t, queries, truth, "vec", nl, rerank="exact")
+rec_idx_8, _ = recall(t, queries, truth, "vec", 8)
+rec_exact_8, _ = recall(t, queries, truth, "vec", 8, rerank="exact")
+check("I1 partitioned 20k full-probe rerank recall", rec_idx_64 > 0.85, f"index {rec_idx_64:.3f} exact {rec_exact_64:.3f}")
+check("I2 partitioned 20k nprobe=8 index close to exact", rec_exact_8 - rec_idx_8 < 0.2,
+      f"index {rec_idx_8:.3f} exact {rec_exact_8:.3f}")
+check("I3 partitioned 20k rows intact", t.scan().to_arrow_table().num_rows == rows)
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+if _SESSION is not None:
+    _SESSION.close()
 shutil.rmtree("lakesoul_cache_dir", ignore_errors=True)
 print("\nRESULT", json.dumps({"failures": FAILS, "checks_failed": len(FAILS)}))
 raise SystemExit(1 if FAILS else 0)

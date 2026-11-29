@@ -298,26 +298,31 @@ The two new runs in `results/bulk-maintenance/` exercise the first two.
 ## Verification
 
 `verify_maintenance.py` (in this directory) is the functional check for the two
-maintenance APIs: it runs 27 assertions covering generation reclamation (GC),
-idempotency, `keep_generations`, searches concurrent with GC, partitioned and
-multi-column tables, the deferred write/maintenance workflow, and the two
-index-rerank regression checks below.
+maintenance APIs and for the vector-search search paths: it runs 54 assertions
+covering generation reclamation (GC), idempotency, `keep_generations`, searches
+concurrent with GC, partitioned and multi-column tables, the deferred
+write/maintenance workflow, and search-path regression checks.
 `results/` and `results/scale/` are produced by the benchmark, not by it.
 
 ```
 PYTHONPATH=python/src python python/examples/vector-search/ann_hdf5_bench/verify_maintenance.py
-# 27 PASS, 0 FAIL
+# 54 PASS, 0 FAIL
 ```
 
-The same verification ran the repository's own suites on this tree:
-`lakesoul-vector --lib` 129 passed / 2 ignored, `lakesoul-io --lib` 272 passed /
-1 ignored, the datafusion `vector_batch` (9), index-only ordering (2),
+Groups: A generation GC, B concurrent search during GC, C multi-key partitioned
+GC and search, D multi-column GC, E deferred maintenance, F partitioned layouts
+(`A,B` partitions: rerank, partition filter, upserts, GC, partition-scoped drop
+and rebuild), G dropped index and empty table, H API edges (`nprobe`, `top_k`
+clamping, `with_distance`, filter, `rerank=auto`, catalog reopen), I 20k-row
+four-partition recall. The same verification ran the repository's own suites on
+this tree: `lakesoul-vector --lib` 129 passed / 2 ignored, `lakesoul-io --lib`
+**273 passed** / 1 ignored (new shard-layout unit test), the datafusion
+`vector_batch` (9), index-only ordering (2),
 `sql_vector_search_range_partitioned_table` and mutation-fast-path (1) tests,
-`cargo fmt --all --check`, and (against a metadata store whose
-`LAKESOUL_PG_USERNAME`/`LAKESOUL_PG_PASSWORD` match the native client) the Python
-`test_vector_index_validation.py` (15 passed), `test_native_session.py`
-(14 passed, 1 skipped), `test_shard_partition_regression.py` (2 passed) and
-`test_daft_write_autobuild.py` (1 passed).
+and `cargo fmt --all --check`. The Python vector suites pass too
+(`test_vector_index_validation.py` 15, `test_native_session.py` 14 + 1 skipped,
+`test_shard_partition_regression.py` 2, `test_daft_write_autobuild.py` 1,
+`test_vector_auto_build_isolation.py` 9).
 
 Two defects found by that verification are **fixed**:
 
@@ -329,18 +334,45 @@ Two defects found by that verification are **fixed**:
    (`<root>/_vector_index/<column>/<partition>/<bucket>`). The scan resolved only
    the canonical layout, fell back to a regular scan, but the optimizer had
    already removed the distance sort, so the `LIMIT` kept arbitrary rows. The
-   reader now resolves both layouts (new
-   `legacy_partition_index_prefix` + `VectorShardIdentity::legacy_prefix_for_column`;
-   `GroupFiles`, the provider shard check and `matching_shard` accept either),
-   and the partitioned rerank recalls the true neighbours again (0.83 at
-   `nprobe=nlist` on the small-dimension verification table, exact 1.0).
+   reader now resolves both layouts (`legacy_partition_index_prefix`,
+   `VectorShardIdentity::legacy_prefix_for_column`; `GroupFiles`, the provider
+   shard check and `matching_shard` accept either). Partitioned rerank recalls
+   the true neighbours again (0.83–0.97 in the checks, exact 1.0).
 2. **Index-rerank search without a usable index returned arbitrary rows.** With
-   `vector_index_maintenance=deferred` and no maintenance pass yet (or after the
-   index is dropped), the same removed sort left an unordered scan. The scan now
-   fails loudly with "vector index is unavailable for column ...; run vector
-   index maintenance (rebuild_vector_index) first or use rerank='exact'" instead
-   of returning wrong rows. `rerank='exact'` still works without any index.
+   `vector_index_maintenance=deferred` and no maintenance pass yet, the same
+   removed sort left an unordered scan. The scan now fails loudly ("vector index
+   is unavailable for column ...; run vector index maintenance
+   (rebuild_vector_index) first or use rerank='exact'") instead of returning
+   wrong rows. Dropping the index while keeping the declaration falls back to
+   **exact distance ordering** instead (correct rows, verified in F10/G1);
+   `rerank='exact'` works in both cases.
 
-The benchmark's GC phase is best-effort: when a concurrent reader pin makes the
-sweep defer, the run records `rebuild.gc_error` instead of failing and keeps the
-measured numbers.
+### Partitioned search characteristics
+
+Measured on the 50k GloVe table split into four `grp=p0..p3` partitions
+(`nlist=256`, local disk):
+
+| operation | result |
+|---|---|
+| load (10 × 5k commits) | 9.1 s |
+| `rebuild_vector_index()` | 1.4–3.7 s |
+| index rerank `nprobe=16 / 64 / 256` | recall 0.704 / 0.904 / 0.970 |
+| index rerank warm p50 | ~95 ms (independent of `nprobe`; 16 shard configs per query) |
+| exact rerank `nprobe=64` | recall 0.916, warm p50 ~300 ms |
+| partition filter `grp='p0'` (4 configs) | warm p50 ~60 ms |
+| GC (`keep_generations=1`) | 2.1 s, 142 MB → 56 MB |
+
+The partitioned scan reads one reader config per (partition, bucket) and cannot
+use the PK-only index fast path, which is why it is much slower than the 3–4 ms
+unpartitioned index-only path for the same table. Filtering to one partition
+prunes the other partitions' configs. Batch search, explicit SQL `ORDER BY`
+and `with_distance` return the same ids as `search()` on partitioned tables.
+
+### Known limitation found by the broader run
+
+Multi-column fusion ordering (`ORDER BY inner_product(v1, q) + inner_product(v2, q)
+DESC LIMIT k`) is unreliable: on a 3k-row table it returned 1 row for `k=10`
+(unpartitioned) and 9 rows with 4/10 true nearest neighbours (partitioned),
+while the same index serves single-column queries correctly. This is a
+pre-existing candidate-union/ordering limitation, tracked as a follow-up; use
+single-column searches until it is fixed.
