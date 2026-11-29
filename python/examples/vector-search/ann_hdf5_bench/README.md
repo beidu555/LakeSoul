@@ -134,6 +134,16 @@ Notes:
   rebuilt index measures the same. The auto-rebuild-on-drift adds occasional
   rebuild work to the write path (upsert p50 rose for the large groups but total
   load throughput stayed at or above the pre-fix numbers).
+- **GloVe-200 large is limited by `nprobe`, not by incremental maintenance.**
+  Its 0.792 recall@10 at the `256/16` group equals the rebuilt index (0.778) and
+  is the ANN ceiling for that probe count; the same incremental table, measured
+  with the fast path in place, gives 0.833 at `nprobe=24` and 0.861 at
+  `nprobe=32` while the query p50 stays at ~3.3 ms (extra probes are almost free
+  now that the index-key path serves the query).  Raise `nprobe` when recall
+  matters more than the last few microseconds.  An offline probe-order study
+  (dot vs cosine vs norm-weighted centroid scores on a 12.5k-row shard) found
+  the current `dot(query, centroid)` order already the best of the simple
+  heuristics, so no ordering change was made.
 - `search_after_load` now waits `--settle-seconds` (default 5 s) for the asynchronous
   automatic index maintenance before measuring, so the number reflects the
   maintained index rather than an in-flight one.
