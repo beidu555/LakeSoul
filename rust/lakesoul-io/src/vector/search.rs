@@ -1652,6 +1652,41 @@ mod tests {
     }
 
     #[test]
+    fn matching_shard_accepts_canonical_and_file_derived_partition_layouts() {
+        let identity = VectorShardIdentity {
+            table_root: "file:///tmp/tbl".into(),
+            partition_desc: "grp=a".into(),
+            bucket_id: 2,
+        };
+        let files = vec!["file:///tmp/tbl/grp=a/part-0_0.vortex".to_string()];
+        let canonical = identity.prefix_for_column("vec").unwrap();
+        let legacy = identity.legacy_prefix_for_column("vec").unwrap();
+        assert_eq!(canonical, "/tmp/tbl/_vector_index/vec/grp=a/2");
+        assert_eq!(legacy, "/tmp/tbl/grp=a/_vector_index/vec/-5/2");
+        // Catalog-canonical shard.
+        let shards = vec![resolved_at(canonical)];
+        assert!(
+            matching_shard(&files, "vec", "/tmp/tbl", &shards, Some(&identity))
+                .unwrap()
+                .is_some()
+        );
+        // File-derived (Python maintenance / inline auto-build) layout.
+        let shards = vec![resolved_at(legacy)];
+        assert!(
+            matching_shard(&files, "vec", "/tmp/tbl", &shards, Some(&identity))
+                .unwrap()
+                .is_some()
+        );
+        // Another partition's shard must not match.
+        let shards = vec![resolved_at("/tmp/tbl/_vector_index/vec/grp=b/2".into())];
+        assert!(
+            matching_shard(&files, "vec", "/tmp/tbl", &shards, Some(&identity))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn logical_identity_selects_the_exact_column_and_bucket() {
         let identity = VectorShardIdentity {
             table_root: "s3://bucket/table".into(),
