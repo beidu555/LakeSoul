@@ -1027,6 +1027,12 @@ class LakeSoulTable:
             raise ValueError(
                 f"column {column!r} is not declared in vector_index_columns"
             )
+        if metric is not None and str(metric).upper() not in (
+            "L2",
+            "IP",
+            "INNERPRODUCT",
+        ):
+            raise ValueError(f"metric must be 'L2' or 'IP', got {metric!r}")
         resolved_metric = metric if metric is not None else config.get("metric", "L2")
         resolved_metric = (
             "IP" if str(resolved_metric).upper() in ("IP", "INNERPRODUCT") else "L2"
