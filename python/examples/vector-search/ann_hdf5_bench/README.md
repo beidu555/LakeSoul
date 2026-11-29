@@ -165,7 +165,10 @@ Notes:
   97% of the returned rows are inside the exact top-20. Raising `nprobe` to
   64-128 (0.924-0.962) costs only ~0.2-0.5 ms thanks to the index-key fast path.
   This is dataset geometry, not an incremental-maintenance defect: the rebuilt
-  index measures the same.
+  index measures the same. Note that the `large` group sets `nprobe=16`
+  explicitly as an aggressive latency budget; the Python search API defaults to
+  `nprobe=64` (`catalog.py`, `vector_search_nprobe`), which already gives 0.924
+  on this GloVe index at ~3.5 ms p50.
 - `search_after_load` now waits `--settle-seconds` (default 5 s) for the asynchronous
   automatic index maintenance before measuring, so the number reflects the
   maintained index rather than an in-flight one.
