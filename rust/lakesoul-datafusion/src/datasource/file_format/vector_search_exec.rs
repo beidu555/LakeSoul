@@ -3770,7 +3770,8 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
         // The reader attaches the index distance as a reserved column; when
         // no index shard was resolvable there is nothing to order by and the
         // fallback scan would return arbitrary rows. Fail loudly instead.
-        if self.vector_search.order_by
+        if !self.verified_source_mode
+            && self.vector_search.order_by
             && self.vector_search.is_single()
             && candidates.iter().any(|batch| {
                 batch
@@ -4984,7 +4985,15 @@ mod shard_identity_tests {
             vec![
                 ("table/_vector_index/vec/p=compactdir1/q=a%2Cb/7".into(), 7),
                 (
+                    "table/p=compactdir1/q=a%2Cb/_vector_index/vec/-5/7".into(),
+                    7
+                ),
+                (
                     "table/_vector_index/other/p=compactdir1/q=a%2Cb/7".into(),
+                    7
+                ),
+                (
+                    "table/p=compactdir1/q=a%2Cb/_vector_index/other/-5/7".into(),
                     7
                 ),
             ]

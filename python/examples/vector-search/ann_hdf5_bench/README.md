@@ -528,3 +528,19 @@ A partition-value pass added two more fixes:
     partitions, late partitions (written after the first build), partition
     scoped index drops and the `LAKESOUL_VECTOR_INDEX_ONLY=0` reader fallback
     all keep their partition columns and fill the limit (O5–O8).
+
+A full native Rust-suite pass caught one more thing:
+
+16. **The vector maintenance work had briefly changed the native write
+    contract.** `maintain_indexes` swallowed vector-index build failures for
+    every table, so a failed index build no longer failed the write (the
+    upstream `index_failure_is_not_reported_as_a_commit_failure` test caught
+    it). Normal tables now propagate index-maintenance failures again; only
+    balanced-mode tables, where a background worker owns index publication,
+    keep best-effort in-process maintenance. The verified-source fallback also
+    no longer requires the index distance column when the index metadata has no
+    source proof, matching its diagnostics contract.
+
+After these fixes the full native suites pass: `lakesoul-io` 276 passed / 1
+ignored and `lakesoul-datafusion` 466 passed, alongside the 116-check
+verification suite.
