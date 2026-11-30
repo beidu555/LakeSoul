@@ -531,9 +531,17 @@ class LakeSoulCatalog:
             requested["text"] = text_index
         for kind, value in requested.items():
             spec = _index.index_kind_spec(kind)
-            props[spec.property_key] = json.dumps(
-                _index.normalize_index_configs(kind, value)
-            )
+            configs = _index.normalize_index_configs(kind, value)
+            # Table names, column names and partition/primary-key columns are
+            # case-folded before the schema is stored.  Fold the indexed
+            # column names the same way so a mixed-case schema field does not
+            # fail validation as "column not found".
+            folded_configs = []
+            for config in configs:
+                config = dict(config)
+                config["column"] = _case_fold_identifier(config["column"])
+                folded_configs.append(config)
+            props[spec.property_key] = json.dumps(folded_configs)
         _apply_vector_layout_defaults(props)
         _validate_vector_layout(props)
         if hash_bucket_num is not None:
@@ -1992,7 +2000,12 @@ class LakeSoulTable:
         """
         from .vector_index import declare_vector_index as _declare
 
-        _declare(self.name, self.namespace, [dict(config) for config in configs])
+        folded = []
+        for config in configs:
+            config = dict(config)
+            config["column"] = _case_fold_identifier(config["column"])
+            folded.append(config)
+        _declare(self.name, self.namespace, folded)
         self._table_info = self._catalog.table(
             self.name, namespace=self.namespace
         )._table_info
