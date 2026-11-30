@@ -16,7 +16,7 @@ unordered rows.
 """
 
 """Functional verification of the vector GC API and deferred maintenance."""
-import json, shutil, threading, time, uuid
+import json, os, shutil, threading, time, uuid
 from pathlib import Path
 
 import numpy as np
@@ -1134,6 +1134,106 @@ try:
 except Exception as error:  # noqa: BLE001
     check("N6 partitioned batch search fills LIMIT", False, str(error)[:140])
     check("N7 partitioned batch matches single search", False)
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# ---------------- O. partition values, multi-key partitions, escape hatches ----------------
+# Comma/equals in a partition value used to come back as sentinel tokens from
+# SQL/scan (and never matched a partition filter).  The descriptor escapes are
+# now encoded and decoded symmetrically in every path (build array, prune,
+# native default value).
+dim, n = 16, 40
+base = unit(n, dim)
+q = unit(1, dim)[0]
+name = "verify_partesc_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema_e = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("grp", pa.string(), nullable=False),
+                      pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), nullable=False)])
+t = cat.create_table(name, path=str(root), schema=schema_e, primary_keys=["id"], partition_by=["grp"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 4, "total_bits": 7, "metric": "IP"}])
+try:
+    escaped = ["a,b", "c=d", "plain"]
+    ids, groups = [], []
+    for index, value in enumerate(escaped):
+        ids.extend(range(index * 10, (index + 1) * 10))
+        groups.extend([value] * 10)
+    t.write_arrow(pa.record_batch([pa.array(ids), pa.array(groups),
+                                   pa.array(base[:len(ids)].tolist(), type=schema_e.field("vec").type)], schema=schema_e))
+    time.sleep(3)
+    t.rebuild_vector_index()
+    with cat.session(reuse=False) as scan_session:
+        scanned = set(scan_session.sql(f'SELECT DISTINCT grp FROM "lakesoul"."default"."{name}"').to_pydict()["grp"])
+    check("O1 escaped partition values round-trip through SQL", scanned == set(escaped), str(scanned))
+    check("O2 escaped partition values round-trip through scan",
+          set(t.scan(columns=["grp"]).to_arrow_table().column("grp").to_pylist()) == set(escaped))
+    for value in ("a,b", "c=d"):
+        result = t.search(q, column="vec", top_k=5, rerank="index", nprobe=4, filter=f"grp = '{value}'")
+        check(f"O3 partition filter matches {value!r}",
+              result.num_rows == 5 and set(result.column("grp").to_pylist()) == {value},
+              str(result.column("grp").to_pylist()[:1]))
+    plain = t.scan(columns=["grp"]).to_arrow_table()
+    check("O4 partition values keep their separator characters",
+          all(len(value) <= 5 for value in plain.column("grp").to_pylist()),
+          str(set(plain.column("grp").to_pylist())))
+except Exception as error:  # noqa: BLE001
+    for label in ("O1 escaped partition values round-trip through SQL",
+                  "O2 escaped partition values round-trip through scan",
+                  "O3 partition filter matches 'a,b'",
+                  "O3 partition filter matches 'c=d'",
+                  "O4 partition values keep their separator characters"):
+        check(label, False, str(error)[:140])
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# Multi-key partitions and a late partition in one table.
+dim, n = 16, 300
+base = unit(n, dim)
+q = unit(1, dim)[0]
+name = "verify_multikey_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema_m = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("grp", pa.string(), nullable=False),
+                      pa.field("p", pa.int32(), nullable=False),
+                      pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), nullable=False)])
+t = cat.create_table(name, path=str(root), schema=schema_m, primary_keys=["id"], partition_by=["grp", "p"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+try:
+    t.write_arrow(pa.record_batch([pa.array(list(range(200))),
+                                   pa.array([f"g{i % 2}" for i in range(200)]),
+                                   pa.array([i % 2 for i in range(200)], type=pa.int32()),
+                                   pa.array(base[:200].tolist(), type=schema_m.field("vec").type)], schema=schema_m))
+    time.sleep(4)
+    t.rebuild_vector_index()
+    out = t.search(q, column="vec", top_k=10, rerank="index", nprobe=16)
+    truth = set(np.argsort(-(base[:200] @ q))[:10].tolist())
+    check("O5 multi-key partition default projection",
+          set(out.column_names) >= {"id", "grp", "p"}
+          and all(g == f"g{int(i) % 2}" and p == int(i) % 2
+                  for i, g, p in zip(out.column("id").to_pylist(), out.column("grp").to_pylist(),
+                                     out.column("p").to_pylist())))
+    check("O6 multi-key partition recall", len(set(out.column("id").to_pylist()) & truth) >= 8,
+          f"{len(set(out.column('id').to_pylist()) & truth)}/10")
+    # A partition written after the first build is indexed by the write path.
+    t.write_arrow(pa.record_batch([pa.array(list(range(200, 300))), pa.array(["g2"] * 100),
+                                   pa.array([0] * 100, type=pa.int32()),
+                                   pa.array(base[200:300].tolist(), type=schema_m.field("vec").type)], schema=schema_m))
+    time.sleep(4)
+    late = t.search(q, column="vec", top_k=10, rerank="index", nprobe=16)
+    truths = set(np.argsort(-(base @ q))[:10].tolist())
+    check("O7 late partition is auto-indexed", len(set(late.column("id").to_pylist()) & truths) >= 7,
+          f"{len(set(late.column('id').to_pylist()) & truths)}/10")
+    os.environ["LAKESOUL_VECTOR_INDEX_ONLY"] = "0"
+    try:
+        alt = t.search(q, column="vec", top_k=10, rerank="index", nprobe=16)
+        check("O8 partitioned fallback path keeps partition columns",
+              alt.num_rows == 10 and "grp" in alt.column_names and "p" in alt.column_names,
+              str(alt.column_names))
+    finally:
+        os.environ.pop("LAKESOUL_VECTOR_INDEX_ONLY", None)
+except Exception as error:  # noqa: BLE001
+    check("O5 multi-key partition default projection", False, str(error)[:140])
+    check("O6 multi-key partition recall", False)
+    check("O7 late partition is auto-indexed", False)
+    check("O8 partitioned fallback path keeps partition columns", False)
 drop(name); shutil.rmtree(root, ignore_errors=True)
 
 if _SESSION is not None:

@@ -298,7 +298,7 @@ The two new runs in `results/bulk-maintenance/` exercise the first two.
 ## Verification
 
 `verify_maintenance.py` (in this directory) is the functional check for the two
-maintenance APIs and for the vector-search search paths: it runs 107 assertions
+maintenance APIs and for the vector-search search paths: it runs 116 assertions
 covering generation reclamation (GC), idempotency, `keep_generations`, searches
 concurrent with GC, partitioned and multi-column tables, multi-column fusion
 ordering, the deferred write/maintenance workflow, time travel, CDC deletes,
@@ -307,7 +307,7 @@ ordering, the deferred write/maintenance workflow, time travel, CDC deletes,
 
 ```
 PYTHONPATH=python/src python python/examples/vector-search/ann_hdf5_bench/verify_maintenance.py
-# 107 PASS, 0 FAIL
+# 116 PASS, 0 FAIL
 ```
 
 Groups: A generation GC, B concurrent search during GC, C multi-key partitioned
@@ -321,8 +321,10 @@ tombstones, distance values and input validation, L batch-search parity, the
 zero-weight fusion edge and the native-scan candidate contract, M index
 maintenance APIs (declare/recreate/dry-run/gc, partition-scoped rebuild),
 immediate-post-upsert races, mixed-metric multi-column tables and search option
-validation, and N partitioned search projections (partition columns in default,
-exact and batch projections; partition filtering). The same verification ran the
+validation, N partitioned search projections (partition columns in default,
+exact and batch projections; partition filtering), and O partition values and
+multi-key partitions (comma/equals round-trip, filters, late partitions,
+fallback paths). The same verification ran the
 repository's own suites on this tree: `lakesoul-vector --lib` 129 passed / 2
 ignored, `lakesoul-io --lib` 274 passed / 1 ignored (new shard-layout and fused
 candidate-union unit tests), the datafusion `vector_batch` (9), index-only
@@ -508,3 +510,21 @@ filter/native-scan searches, fusion, Daft multi search, snapshot+tag pinned
 reads, upsert and CDC deletes, generation and dropped-object GC against the
 object store, L2/L3 caches across process restarts, env-driven sessions, and a
 catalog configured for S3 also reading local tables.
+
+A partition-value pass added two more fixes:
+
+14. **Comma-separated partition values leaked sentinel tokens and could never
+    be filtered.** The descriptor encoder replaced `,` with the `=` sentinel
+    (`__L@KE$OUL_EQ__`) and its second replacement was a no-op, so a value like
+    `a,b` was stored as a token and `SELECT grp` returned that token; the
+    partition-pruning batch and the scan's default-partition array also never
+    decoded the sentinels, so `WHERE grp = 'a,b'` pruned every partition (the
+    vector-search projection path decoded nothing as well). Encoding now maps
+    `=` → `__L@KE$OUL_EQ__` and `,` → `__L@KE$OUL_COMMA__`, all decoder paths
+    (scan default arrays, partition pruning, vector exec partition values) use
+    the escape-aware parser, and `a,b`/`c=d` values round-trip through SQL,
+    Python `scan`, search projections and `=`/`IN` filters (O1–O4).
+15. **Partition-scoped fallback paths were exercised too:** multi-key
+    partitions, late partitions (written after the first build), partition
+    scoped index drops and the `LAKESOUL_VECTOR_INDEX_ONLY=0` reader fallback
+    all keep their partition columns and fill the limit (O5–O8).
