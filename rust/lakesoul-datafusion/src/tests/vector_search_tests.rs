@@ -3428,6 +3428,116 @@ async fn sql_vector_search_range_partitioned_table() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_vector_search_partitioned_index_ordering_projects_partition_columns() {
+    // Regression: the index-only ordering path defers payload to a second
+    // native-reader pass.  That pass must carry the range partition columns
+    // (and the reader config must register the range partitions) or a
+    // partitioned scan fails the projection above with
+    // `Unable to get field named <partition>`.  The older partitioned test
+    // enables exact rerank, which takes the non-narrow reader path and never
+    // defers payload, so it could not catch this.
+    use crate::tests::create_partitioned_vector_table;
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "vec_search_sql_partitioned_index_ordering";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    create_partitioned_vector_table(
+        client.clone(),
+        table_name,
+        partitioned_vector_schema(),
+        &vector_configs(),
+    )
+    .await
+    .unwrap();
+
+    let n = 200u64;
+    let ids: Vec<u64> = (0..n).collect();
+    let parts: Vec<i32> = ids.iter().map(|id| (*id % 2) as i32).collect();
+    let vectors = seeded_vectors(n as usize, 7);
+    crate::lakesoul_table::LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(make_partitioned_vector_batch(&parts, &ids, &vectors))
+        .await
+        .unwrap();
+
+    let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
+    ctx.sql("SET lakesoul_vector_search.nprobe = 4")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let query = [0.1f32, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, 0.8];
+    let q = query
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "select id, part from \"lakesoul\".default.{table_name} \
+         order by array_distance(vec, ARRAY[{q}]) limit 10"
+    );
+    let plan = ctx
+        .sql(&format!("explain {sql}"))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let plan_text = plan
+        .iter()
+        .map(|batch| {
+            let reason = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .expect("plan text");
+            reason.iter().flatten().collect::<Vec<_>>().join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan_text.contains("LakeSoulVectorSearchExec"),
+        "expected the vector search exec, plan: {plan_text}"
+    );
+    let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+    let mut returned: Vec<(u64, i32)> = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::UInt64Array>()
+            .expect("id column");
+        let parts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Int32Array>()
+            .expect("part column");
+        for (id, part) in ids.values().iter().zip(parts.values().iter()) {
+            assert_eq!(*part, (*id % 2) as i32, "partition value of id {id}");
+            returned.push((*id, *part));
+        }
+    }
+    assert_eq!(
+        returned.len(),
+        10,
+        "partitioned index-only query must fill the limit"
+    );
+    let expected = brute_force_topk(&vectors, &query, 10);
+    let hits = returned
+        .iter()
+        .filter(|(id, _)| expected.contains(id))
+        .count();
+    assert!(
+        hits >= 8,
+        "partitioned recall {hits}/10, returned={returned:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sql_vector_batch_ip_metric() {
     // The snapshot batch entry must support the inner-product metric in both
     // its index-only and its exact mode, with the same ranking direction as

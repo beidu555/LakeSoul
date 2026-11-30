@@ -998,7 +998,20 @@ impl LakeSoulVectorSearchExec {
                     })
                     .collect::<Vec<_>>(),
             ));
-            builder = builder.with_partition_schema(partition_schema);
+            // The native reader derives its partition schema from the config's
+            // range-partition list, then fills the values from
+            // `default_column_value`.  Registering only the partition schema
+            // left that list empty, so the reader stripped the partition
+            // columns and partitioned vector scans failed the projection with
+            // `Unable to get field named <partition>`.
+            builder = builder
+                .with_range_partitions(
+                    self.partition_cols
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect(),
+                )
+                .with_partition_schema(partition_schema);
             for ((name, _), value) in self.partition_cols.iter().zip(partition_values) {
                 builder = builder
                     .with_default_column_value(name.clone(), scalar_to_string(value));
@@ -1090,6 +1103,36 @@ impl LakeSoulVectorSearchExec {
             }
         }
         Ok(builder.build())
+    }
+
+    /// Schema handed to extra native-reader passes (deferred payload,
+    /// ranked-row payload, filtered candidates).  A partitioned read must
+    /// keep its partition columns here: the reader resolves every configured
+    /// range partition against this schema before filling its value from the
+    /// file group.
+    fn reader_schema(&self) -> SchemaRef {
+        if self.partition_cols.is_empty() {
+            return Arc::clone(&self.file_schema);
+        }
+        // The projection may not reference every partition column (e.g. a
+        // fusion query that selects only the primary key), but the native
+        // reader resolves its range-partition schema against the schema it is
+        // handed.  Add any missing partition columns here; the batches are
+        // projected back to `self.schema` before they leave the exec.
+        let mut fields = self.candidate_schema.fields().to_vec();
+        for (name, data_type) in &self.partition_cols {
+            if !fields.iter().any(|field| field.name() == name) {
+                fields.push(Arc::new(arrow::datatypes::Field::new(
+                    name,
+                    data_type.clone(),
+                    true,
+                )));
+            }
+        }
+        Arc::new(Schema::new_with_metadata(
+            fields,
+            self.candidate_schema.metadata().clone(),
+        ))
     }
 
     /// The columns the ranking needs: the primary keys, the searched vector
@@ -3395,7 +3438,7 @@ impl LakeSoulVectorSearchExec {
         counters.ranked.add(kept.num_rows());
         let filters = self.pk_filters(&kept)?;
         let configs =
-            self.build_configs(&self.file_schema, filters, nprobe, parallelism)?;
+            self.build_configs(&self.reader_schema(), filters, nprobe, parallelism)?;
         let payload = Self::read_configs(configs, context, span, profile)?;
         let payload_rows: usize = payload.iter().map(|batch| batch.num_rows()).sum();
         counters.payload_rows.add(payload_rows);
@@ -3440,7 +3483,7 @@ impl LakeSoulVectorSearchExec {
         counters.ranked.add(kept.num_rows());
         let filters = self.pk_filters(&kept)?;
         let configs =
-            self.build_configs(&self.file_schema, filters, nprobe, parallelism)?;
+            self.build_configs(&self.reader_schema(), filters, nprobe, parallelism)?;
         let payload = Self::read_configs(configs, context, span, profile)?;
         let payload_rows: usize = payload.iter().map(|batch| batch.num_rows()).sum();
         counters.payload_rows.add(payload_rows);
@@ -3595,10 +3638,11 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
             Arc::clone(&self.file_schema)
         };
         if partitioned {
-            // A range-partitioned read must carry the partition columns (the
-            // reader fills their values from the file group) and the primary
-            // keys the merge needs, so read the whole candidate schema.
-            ranking_schema = Arc::clone(&self.candidate_schema);
+            // A partitioned read must carry the partition columns in the
+            // schema handed to the native reader: `io_partition_schema`
+            // resolves every configured range partition against that schema.
+            // The reader fills the values from the file group.
+            ranking_schema = self.reader_schema();
         }
         if self.verified_source_mode {
             ranking_schema = self.verified_fallback_schema.clone().ok_or_else(|| {

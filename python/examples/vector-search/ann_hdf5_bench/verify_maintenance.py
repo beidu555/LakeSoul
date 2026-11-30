@@ -1074,6 +1074,68 @@ for label, fn, exc in option_checks:
         check(label, False, f"wrong exception {type(error).__name__}: {error}"[:100])
 drop(name); shutil.rmtree(root, ignore_errors=True)
 
+# ---------------- N. partitioned vector search keeps partition columns ----------------
+# Regression: the vector exec's deferred-payload / ranked-payload reads passed
+# the file-only schema to the native reader, so a partitioned scan lost its
+# range partition columns and failed the projection with
+# `Unable to get field named <partition>`.  The default search projection
+# (all non-vector columns, partition column included) is the common case.
+dim, n = 16, 600
+base = unit(n, dim)
+q = unit(1, dim)[0]
+name = "verify_partvec_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema_p = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("grp", pa.string(), nullable=False),
+                      pa.field("payload", pa.string(), nullable=False),
+                      pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), nullable=False)])
+t = cat.create_table(name, path=str(root), schema=schema_p, primary_keys=["id"], partition_by=["grp"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+rows = [{"id": i, "grp": f"p{i % 2}", "payload": f"row{i}", "vec": base[i]} for i in range(n)]
+t.write_arrow(pa.record_batch([pa.array([r["id"] for r in rows]), pa.array([r["grp"] for r in rows]),
+                               pa.array([r["payload"] for r in rows]),
+                               pa.array([r["vec"] for r in rows], type=schema_p.field("vec").type)], schema=schema_p))
+time.sleep(5)
+t.rebuild_vector_index()
+truth = set(np.argsort(-(base @ q))[:10].tolist())
+try:
+    got = t.search(q, column="vec", top_k=10, rerank="index", nprobe=16)
+    check("N1 partitioned default projection returns the partition column",
+          "grp" in got.column_names, str(got.column_names))
+    check("N2 partitioned default projection fills LIMIT",
+          got.num_rows == 10, str(got.num_rows))
+    check("N3 partitioned default projection recall",
+          len(set(got.column("id").to_pylist()) & truth) >= 8,
+          f"{len(set(got.column('id').to_pylist()) & truth)}/10")
+except Exception as error:  # noqa: BLE001
+    check("N1 partitioned default projection returns the partition column", False, str(error)[:140])
+    check("N2 partitioned default projection fills LIMIT", False)
+    check("N3 partitioned default projection recall", False)
+try:
+    exact = t.search(q, column="vec", top_k=10, rerank="exact", nprobe=16)
+    check("N4 partitioned exact default projection",
+          exact.num_rows == 10 and "grp" in exact.column_names, str(exact.column_names))
+except Exception as error:  # noqa: BLE001
+    check("N4 partitioned exact default projection", False, str(error)[:140])
+try:
+    filtered = t.search(q, column="vec", top_k=10, rerank="index", nprobe=16, filter="grp = 'p0'")
+    check("N5 partitioned filter keeps partition column values",
+          filtered.num_rows == 10 and set(filtered.column("grp").to_pylist()) == {"p0"},
+          str(set(filtered.column("grp").to_pylist())))
+except Exception as error:  # noqa: BLE001
+    check("N5 partitioned filter keeps partition column values", False, str(error)[:140])
+# Batch search must resolve the file-derived partition layout Python builds.
+try:
+    batch = t.search_batch([q], column="vec", top_k=10, rerank="index", nprobe=16)
+    check("N6 partitioned batch search fills LIMIT", len(batch.ids[0]) == 10, str(len(batch.ids[0])))
+    single_ids = set(t.search(q, column="vec", top_k=10, rerank="index", nprobe=16).column("id").to_pylist())
+    check("N7 partitioned batch matches single search", set(batch.ids[0]) == single_ids,
+          f"{batch.ids[0][:3]} vs {sorted(single_ids)[:3]}")
+except Exception as error:  # noqa: BLE001
+    check("N6 partitioned batch search fills LIMIT", False, str(error)[:140])
+    check("N7 partitioned batch matches single search", False)
+drop(name); shutil.rmtree(root, ignore_errors=True)
+
 if _SESSION is not None:
     _SESSION.close()
 shutil.rmtree("lakesoul_cache_dir", ignore_errors=True)
