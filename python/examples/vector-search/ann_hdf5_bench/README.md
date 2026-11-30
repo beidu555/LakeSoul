@@ -440,3 +440,38 @@ fusion, partitioned and multi-key tables, deferred/drop/recreate/GC
 maintenance, pinned time travel and tags, CDC tombstones, concurrent sessions,
 Daft `vector_search`/`multi_vector_search`, the native-scan candidate contract,
 and determinism across rebuilds.
+
+A maintenance-focused pass (build/drop/rebuild, upsert, drift compaction,
+automatic worker compaction and GC, plus the three cache tiers) added one more
+defect and documented two operational constraints:
+
+10. **Object-store catalogs configured only writes.** Constructing
+    `LakeSoulCatalog.from_env(object_store_options=...)` produced an S3 table
+    that could be written and indexed but not searched: the catalog's query
+    session registered only `file://`. `LakeSoulCatalog` now accepts a
+    `warehouse_prefix` and forwards both the warehouse and the object-store
+    options (credentials, bucket) to every session it creates; an explicit
+    per-session mapping still wins. `python/tests/vector/test_s3_vector_search.py`
+    covers the end-to-end S3 path (opt-in via `LAKESOUL_TEST_S3_*`) and
+    `test_catalog_session_options.py` pins the forwarding contract.
+
+Operational findings:
+
+* **Automatic GC is scoped and grace-bounded.** The worker retires objects for
+  `vector_maintenance_mode=balanced` tables only, requires the
+  `vector_gc_object_registry` migration (`V4000007`) to be installed, and
+  enforces an effective 300 s minimum reader grace even when a column sets
+  `gc_grace_seconds: 0`. With superseded generations aged past that window the
+  worker retires and claims them (`objects_retired > 0`, registry rows marked
+  retired/deleted). On `file://` tables the local-store deletion path reports
+  those aged segments as already absent without unlinking the files — a known
+  local-dev leak left as a follow-up; S3 deletion is covered by the native GC
+  tests.
+* **The three cache tiers behave as designed.** L1 memory (1 MiB budget,
+  lazy index) returns identical ids to the default 512 MiB baseline; L2 local
+  SSD index cache only helps across processes and is populated on the first
+  cold query (128 files in the test, cold/warm ids identical to baseline); the
+  L3 object-store page cache requires an S3-backed table and
+  `LAKESOUL_CACHE=1` (vector index segments deliberately bypass it), and both
+  cold and warm runs returned the exact ranking with a populated cache
+  directory.
