@@ -581,3 +581,20 @@ A focused retrieval-quality pass found one more vector-search defect:
 The retrieval matrix (exact re-rank at full probe, filtered/partitioned/
 multi-bucket/multi-file exactness, batch, multi-column, fusion, incremental
 insert/upsert, duplicates, `nlist=1`, `top_k>rows`) passes 32/32 checks.
+
+A retrieval-edge pass added one configuration fix:
+
+21. **Mixed-case vector-index column names were rejected.** Table and column
+    identifiers are case-folded before the schema is stored, but the
+    `vector_index`/`text_index` configuration kept the caller's spelling, so
+    `create_table(schema=[... "Vec" ...], vector_index=[{"column": "Vec"}])`
+    failed with `column 'Vec' not found in table schema (columns: ['id',
+    'vec'])`. Index configuration columns are now folded exactly like primary
+    keys and partition columns (`declare_vector_index` too), with a regression
+    test.
+
+The retrieval-edge matrix also verifies `exact_overfetch` actually widens the
+candidate window, `parallelism` does not change results, `total_bits`
+1/3/7 build and quantize as expected, `nlist` extremes, variable-length `List`
+vectors, overwritten-row version resolution, CDC tombstones, three-column
+fusion, dimensions 512/1024, and repeatability: 39/39 checks pass.

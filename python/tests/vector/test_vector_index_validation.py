@@ -420,3 +420,61 @@ def test_sparse_write_preserves_omitted_vector_and_text_indexes(
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_create_table_folds_mixed_case_vector_index_column(tmp_path) -> None:
+    """A mixed-case schema field also works in the vector_index column name.
+
+    Table/column identifiers are case-folded before the schema is stored; the
+    index configuration must be folded the same way, otherwise create_table
+    reports the column as missing even though the (folded) schema has it.
+    """
+    cat = _catalog()
+    name = "vec_val_mixed_case_" + uuid4().hex[:8]
+    path = str(tmp_path / name)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.uint64(), False),
+            pa.field("Vec", pa.list_(pa.field("item", pa.float32()), DIM), False),
+        ]
+    )
+    try:
+        table = cat.create_table(
+            name,
+            path=path,
+            schema=schema,
+            primary_keys=["ID"],
+            vector_index=[
+                {"column": "Vec", "dim": DIM, "nlist": 8, "total_bits": 7, "metric": "L2"}
+            ],
+        )
+        assert table.vector_index_columns == ("vec",)
+        rng = np.random.default_rng(7)
+        vectors = rng.random((20, DIM), dtype=np.float32)
+        table.write_arrow(
+            pa.record_batch(
+                [
+                    pa.array(range(20), type=pa.uint64()),
+                    pa.FixedSizeListArray.from_arrays(
+                        pa.array(vectors.flatten(), type=pa.float32()), DIM
+                    ),
+                ],
+                schema=pa.schema(
+                    [
+                        pa.field("id", pa.uint64(), False),
+                        pa.field(
+                            "vec", pa.list_(pa.field("item", pa.float32()), DIM), False
+                        ),
+                    ]
+                ),
+            )
+        )
+        import time
+
+        time.sleep(4)
+        table.rebuild_vector_index()
+        result = table.search(vectors[0], column="vec", top_k=5, rerank="exact")
+        assert result.num_rows == 5
+    finally:
+        cat.drop_table(name, if_exists=True)
+        shutil.rmtree(path, ignore_errors=True)
