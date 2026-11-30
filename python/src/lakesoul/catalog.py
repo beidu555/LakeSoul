@@ -258,6 +258,7 @@ class LakeSoulCatalog:
         max_retry: int = 3,
         namespace: str = "default",
         object_store_options: Mapping[str, str] | None = None,
+        warehouse_prefix: str | None = None,
         _client: Any | None = None,
     ) -> None:
         if not namespace:
@@ -299,6 +300,9 @@ class LakeSoulCatalog:
         self._object_store_options = MappingProxyType(
             _validate_string_mapping("object_store_options", object_store_options or {})
         )
+        if warehouse_prefix is not None and not isinstance(warehouse_prefix, str):
+            raise TypeError("warehouse_prefix must be a string or None")
+        self._warehouse_prefix = warehouse_prefix
 
     @classmethod
     def from_env(
@@ -306,10 +310,12 @@ class LakeSoulCatalog:
         *,
         namespace: str = "default",
         object_store_options: Mapping[str, str] | None = None,
+        warehouse_prefix: str | None = None,
     ) -> LakeSoulCatalog:
         return cls(
             namespace=namespace,
             object_store_options=object_store_options,
+            warehouse_prefix=warehouse_prefix,
             _client=NativeMetadataClient.from_env(),
         )
 
@@ -328,8 +334,20 @@ class LakeSoulCatalog:
         """
         if reuse and self._session is not None and not kwargs:
             return self._session
-        metadata_config = kwargs.pop("metadata_config", self._metadata_config)
-        session = LakeSoulSession(metadata_config=metadata_config, **kwargs)
+        user_kwargs = dict(kwargs)
+        # The catalog's object-store options must reach the query session as
+        # well: otherwise S3/HDFS tables are writable but not searchable (the
+        # session only registers `file://`).  An explicit per-session mapping
+        # still wins.
+        session_options = user_kwargs.pop("object_store_options", None)
+        if session_options is None:
+            session_options = dict(self._object_store_options)
+        if session_options:
+            user_kwargs["object_store_options"] = session_options
+        if "warehouse_prefix" not in user_kwargs and self._warehouse_prefix is not None:
+            user_kwargs["warehouse_prefix"] = self._warehouse_prefix
+        metadata_config = user_kwargs.pop("metadata_config", self._metadata_config)
+        session = LakeSoulSession(metadata_config=metadata_config, **user_kwargs)
         if reuse and not kwargs:
             self._session = session
         return session
