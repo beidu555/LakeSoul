@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import math
 import logging
+import numbers
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -53,7 +54,9 @@ def _validate_int_option(name: str, value: Any, *, minimum: int | None = None) -
     """Reject non-integer / out-of-range integer search options early."""
     if value is None:
         return
-    if isinstance(value, bool) or not isinstance(value, int):
+    # ``numbers.Integral`` accepts the integer types users commonly get from
+    # NumPy/pandas while still rejecting floats, strings and bools.
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
         raise TypeError(f"{name} must be an integer, got {value!r}")
     if minimum is not None and value < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {value}")

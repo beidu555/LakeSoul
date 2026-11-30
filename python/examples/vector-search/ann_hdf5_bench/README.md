@@ -298,7 +298,7 @@ The two new runs in `results/bulk-maintenance/` exercise the first two.
 ## Verification
 
 `verify_maintenance.py` (in this directory) is the functional check for the two
-maintenance APIs and for the vector-search search paths: it runs 100 assertions
+maintenance APIs and for the vector-search search paths: it runs 107 assertions
 covering generation reclamation (GC), idempotency, `keep_generations`, searches
 concurrent with GC, partitioned and multi-column tables, multi-column fusion
 ordering, the deferred write/maintenance workflow, time travel, CDC deletes,
@@ -307,7 +307,7 @@ ordering, the deferred write/maintenance workflow, time travel, CDC deletes,
 
 ```
 PYTHONPATH=python/src python python/examples/vector-search/ann_hdf5_bench/verify_maintenance.py
-# 100 PASS, 0 FAIL
+# 107 PASS, 0 FAIL
 ```
 
 Groups: A generation GC, B concurrent search during GC, C multi-key partitioned
@@ -321,7 +321,8 @@ tombstones, distance values and input validation, L batch-search parity, the
 zero-weight fusion edge and the native-scan candidate contract, M index
 maintenance APIs (declare/recreate/dry-run/gc, partition-scoped rebuild),
 immediate-post-upsert races, mixed-metric multi-column tables and search option
-validation. The same verification ran the
+validation, and N partitioned search projections (partition columns in default,
+exact and batch projections; partition filtering). The same verification ran the
 repository's own suites on this tree: `lakesoul-vector --lib` 129 passed / 2
 ignored, `lakesoul-io --lib` 274 passed / 1 ignored (new shard-layout and fused
 candidate-union unit tests), the datafusion `vector_batch` (9), index-only
@@ -475,3 +476,35 @@ Operational findings:
   `LAKESOUL_CACHE=1` (vector index segments deliberately bypass it), and both
   cold and warm runs returned the exact ranking with a populated cache
   directory.
+
+A partitioned-table and S3 pass added three more fixes:
+
+11. **Partitioned vector searches lost their partition columns.** The vector
+    exec handed the file-only schema to the native reader for its deferred
+    payload and ranked-payload reads, and never registered the range partitions
+    in the reader config. Any default projection (which includes the range
+    partition column) therefore failed with `Unable to get field named
+    <partition>` / `partition not in taget schema`; only queries that filtered
+    on the partition or selected data columns worked. The exec now registers
+    the range partitions and hands every payload read a schema that contains
+    them (projecting them away again before the batch leaves the exec). This
+    also fixes fusion queries that select only the primary key. A Rust
+    regression test exercises the index-only ordering path, which the existing
+    exact-rerank partitioned test did not cover.
+12. **Native batch search only knew the canonical partition layout.** Python
+    builds a partition's index under the file-derived layout
+    (`<root>/<partition>/_vector_index/...`) while the batch snapshot only
+    derived the canonical `<root>/_vector_index/<column>/<partition>/<bucket>`
+    prefix, so partitioned tables failed batch search with `missing batch index
+    shard` (the SQL fallback then hit the same partition projection bug).
+    The batch snapshot now resolves both layouts.
+13. **Integer search options rejected NumPy integers.** After adding strict
+    option validation, `np.int64`/`np.uint32` values raised `TypeError` because
+    the check used `isinstance(value, int)`. It now accepts
+    `numbers.Integral` while still rejecting bools, floats and strings.
+
+The S3 matrix (35 checks) also passed end to end: partitioned index/exact/batch/
+filter/native-scan searches, fusion, Daft multi search, snapshot+tag pinned
+reads, upsert and CDC deletes, generation and dropped-object GC against the
+object store, L2/L3 caches across process restarts, env-driven sessions, and a
+catalog configured for S3 also reading local tables.

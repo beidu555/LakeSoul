@@ -216,7 +216,7 @@ fn snapshot_shard_files(
     table_root: &str,
     files: &[DataFileInfo],
     column: &str,
-) -> Result<Vec<(String, Vec<String>)>> {
+) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
     let mut groups: BTreeMap<(String, u32), Vec<String>> = BTreeMap::new();
     for file in files {
         let bucket_id = file
@@ -241,10 +241,16 @@ fn snapshot_shard_files(
                 partition_desc,
                 bucket_id,
             };
-            identity
+            let canonical = identity
                 .prefix_for_column(column)
-                .map(|prefix| (prefix, files))
-                .map_err(|error| DataFusionError::External(error.into_boxed_error()))
+                .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+            // A partition whose index was built by the file-derived layout
+            // (Python writes one directory per data partition) lives under
+            // `<root>/<partition>/_vector_index/...`, not under the canonical
+            // `<root>/_vector_index/.../<partition>`.  Keep both candidates so
+            // the batch snapshot resolves whichever layout is committed.
+            let legacy = identity.legacy_prefix_for_column(column).ok();
+            Ok((canonical, legacy, files))
         })
         .collect::<Result<Vec<_>>>()?;
     shards.sort_by(|left, right| left.0.cmp(&right.0));
@@ -357,7 +363,19 @@ impl NativeBatchSnapshot {
                 column,
             )?;
             let mut shards = Vec::with_capacity(groups.len());
-            for (prefix, files) in groups {
+            for (canonical, legacy, files) in groups {
+                let resolved = if metadata.index_views.contains_key(&canonical) {
+                    canonical
+                } else if let Some(legacy) =
+                    legacy.filter(|legacy| metadata.index_views.contains_key(legacy))
+                {
+                    legacy
+                } else {
+                    return Err(DataFusionError::Execution(format!(
+                        "missing batch index shard {canonical:?}"
+                    )));
+                };
+                let prefix = resolved;
                 let view = metadata.index_views.get(&prefix).ok_or_else(|| {
                     DataFusionError::Execution(format!(
                         "missing batch index shard {prefix:?}"
@@ -933,10 +951,12 @@ mod tests {
             vec![
                 (
                     "table/_vector_index/vec/p=compactdir1/q=2/3".into(),
+                    Some("table/p=compactdir1/q=2/_vector_index/vec/-5/3".into()),
                     vec![files[0].path.clone(), files[2].path.clone()]
                 ),
                 (
                     "table/_vector_index/vec/p=other/q=2/3".into(),
+                    Some("table/p=other/q=2/_vector_index/vec/-5/3".into()),
                     vec![files[1].path.clone()]
                 ),
             ]
