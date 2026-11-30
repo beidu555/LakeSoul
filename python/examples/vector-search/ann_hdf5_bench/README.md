@@ -598,3 +598,24 @@ candidate window, `parallelism` does not change results, `total_bits`
 1/3/7 build and quantize as expected, `nlist` extremes, variable-length `List`
 vectors, overwritten-row version resolution, CDC tombstones, three-column
 fusion, dimensions 512/1024, and repeatability: 39/39 checks pass.
+
+A scan-source retrieval pass found one more fusion defect:
+
+22. **Multi-column fusion on a filtered `LakeSoulScan` ignored the filter.**
+    `multi_vector_search(..., source=table.scan(filter=...))` ran the
+    table-level native fusion SQL for every source, so a filtered scan
+    returned rows outside its filter (and its exact distances were computed
+    over a lazy Daft plan that could reuse the first column's UDF). Scan
+    sources now stay on the reader path: the reader applies the filter and
+    returns a bounded candidate set, and fusion ranks those candidates with a
+    small vectorized pass. The regression test uses a filtered scan with two
+    distinct indexed columns and checks both the filter and every fused
+    distance.
+
+Retrieval edges verified in the same pass: zero/tie queries, projections and
+deferred payload, metric override, mixed metrics, fusion on filtered/CDC
+sources, incremental appends without an explicit rebuild, ragged `List`
+rejection, rotator/seed/faster-config variants, 16 hash buckets, concurrent
+rebuild/drop during search, batch chunking, index-distance ordering and filter
+selectivity. The candidate-widening cap for very selective exact filters is
+tunable with `LAKESOUL_VECTOR_FILTER_MAX_OVERFETCH` (raised it fills the page).
