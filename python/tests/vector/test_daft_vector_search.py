@@ -413,8 +413,12 @@ def _two_column_schema() -> pa.Schema:
     )
 
 
-def _create_two_column_table(vectors: np.ndarray) -> tuple[object, object, str]:
+def _create_two_column_table(
+    vectors: np.ndarray, second_vectors: np.ndarray | None = None
+) -> tuple[object, object, str]:
     cat = _catalog()
+    second = vectors if second_vectors is None else second_vectors
+    assert second.shape == vectors.shape
     table_name = "vec_daft_multi"
     table_path = f"/tmp/lakesoul_test/{table_name}"
     try:
@@ -454,7 +458,7 @@ def _create_two_column_table(vectors: np.ndarray) -> tuple[object, object, str]:
                 pa.array(vectors.flatten(), type=pa.float32()), DIM
             ),
             pa.FixedSizeListArray.from_arrays(
-                pa.array(vectors.flatten(), type=pa.float32()), DIM
+                pa.array(second.flatten(), type=pa.float32()), DIM
             ),
         ],
         schema=pa.schema(
@@ -467,6 +471,79 @@ def _create_two_column_table(vectors: np.ndarray) -> tuple[object, object, str]:
     )
     table.write_arrow(batch)
     return cat, table, table_path
+
+
+def test_daft_multi_vector_search_fusion_distinct_columns_distance() -> None:
+    """The fused distance is the weighted sum, not a repeated first term.
+
+    Regression: with ``with_distance=True`` the legacy Daft fusion path used
+    to evaluate several calls of the same distance UDF in one expression;
+    Daft then reused the first call's result, so the reported fused distance
+    became ``(w_a + w_b) * distance(vec_a)``.
+    """
+    from lakesoul.daft import multi_vector_search
+
+    rng = np.random.default_rng(101)
+    train = rng.normal(size=(160, DIM)).astype(np.float32)
+    train_b = rng.normal(size=(160, DIM)).astype(np.float32)
+    query = rng.normal(size=DIM).astype(np.float32)
+    query_b = rng.normal(size=DIM).astype(np.float32)
+    weights = {"vec_a": 0.5, "vec_b": 1.5}
+    _, table, table_path = _create_two_column_table(train, train_b)
+    try:
+        result = (
+            multi_vector_search(
+                table,
+                {"vec_a": query.tolist(), "vec_b": query_b.tolist()},
+                top_k=10,
+                nprobe=8,
+                weights=weights,
+                rerank="exact",
+                with_distance=True,
+            )
+            .collect()
+            .to_arrow()
+        )
+        assert set(result.column_names) == {
+            "id",
+            "vec_a",
+            "vec_b",
+            "vector_distance",
+        }, result.column_names
+        ids = result.column("id").to_pylist()
+        distances = result.column("vector_distance").to_pylist()
+        assert ids, "fusion returned no candidates"
+        assert distances == sorted(distances)
+        for row_id, distance in zip(ids, distances):
+            exact = float(
+                weights["vec_a"] * np.linalg.norm(train[row_id] - query)
+                + weights["vec_b"] * np.linalg.norm(train_b[row_id] - query_b)
+            )
+            assert abs(distance - exact) <= 0.05 * max(exact, 1.0), (
+                row_id,
+                distance,
+                exact,
+            )
+
+        without = (
+            multi_vector_search(
+                table,
+                {"vec_a": query.tolist(), "vec_b": query_b.tolist()},
+                top_k=5,
+                nprobe=8,
+                weights=weights,
+                rerank="exact",
+            )
+            .collect()
+            .to_arrow()
+        )
+        assert without.column_names == ["id", "vec_a", "vec_b"], (
+            "internal fusion term columns must not leak:",
+            without.column_names,
+        )
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
 
 
 def test_daft_multi_vector_search_fusion() -> None:
