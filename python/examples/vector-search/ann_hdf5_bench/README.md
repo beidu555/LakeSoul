@@ -542,5 +542,26 @@ A full native Rust-suite pass caught one more thing:
     source proof, matching its diagnostics contract.
 
 After these fixes the full native suites pass: `lakesoul-io` 276 passed / 1
-ignored and `lakesoul-datafusion` 466 passed, alongside the 116-check
-verification suite.
+ignored and `lakesoul-datafusion` 467 passed, alongside the verification suite.
+
+A deeper pass over the SQL/batch/API surface found three more correctness gaps:
+
+17. **`LIMIT k OFFSET m` silently returned the first `k` rows.** The vector
+    pushdown marker describes a top-k candidate window and the index-only path
+    removes the Sort/Limit above the scan; an OFFSET plan was rewritten anyway,
+    so `LIMIT 10 OFFSET 5` returned the same rows as `LIMIT 10`. Plans with a
+    non-zero OFFSET are now left as regular exact scans (the plan keeps a normal
+    full scan + Sort), with a regression test that also asserts the pushdown is
+    absent.
+18. **A missing snapshot id returned an empty result instead of failing.**
+    `search(snapshot=unknown)` registered a pinned view that resolved to no
+    partitions, so the caller saw zero rows rather than "snapshot does not
+    exist". `register_snapshot` now checks the table's snapshot list first and
+    raises; `tag` already failed loudly.
+19. **Batch search resurrected CDC delete tombstones.** The native batch path
+    correctly rejects CDC tables, but the SQL-fallback verification read
+    (`read_live_keys`) did not pass the change column, so the tombstone row kept
+    its key "live" and index-mode batches returned deleted ids. The read now
+    applies the CDC filter, and the verification suite checks a mixed
+    insert/delete table (five new P checks, including SQL OFFSET and the invalid
+    snapshot).

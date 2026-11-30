@@ -2550,6 +2550,70 @@ async fn sql_vector_search_ip_index_only_ordering() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_vector_search_limit_offset_returns_the_exact_slice() {
+    // The vector marker describes a top-k candidate window only.  A plan with
+    // OFFSET must not be rewritten to the index-only path (which drops the
+    // sort/limit above the scan): doing so returned the first `fetch` rows
+    // again instead of the requested slice.
+    use crate::tests::create_table_with_vector_index;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "vec_search_sql_limit_offset";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(vector_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_vector_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &vector_configs(),
+    )
+    .await
+    .unwrap();
+
+    let n = 400u64;
+    let vectors = seeded_vectors(n as usize, 7);
+    let ids: Vec<u64> = (0..n).collect();
+    let table = crate::lakesoul_table::LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap();
+    table
+        .execute_upsert(make_batch(&ids, &vectors))
+        .await
+        .unwrap();
+    assert_vector_index_built(table_name);
+
+    let query = [0.1f32, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, 0.8];
+    let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
+    let q = query
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "select id from \"lakesoul\".default.{table_name} \
+         order by array_distance(vec, ARRAY[{q}]) limit 10 offset 5"
+    );
+    let explain = explain_plan(&ctx, &format!("EXPLAIN VERBOSE {sql}")).await;
+    assert!(
+        !explain.contains("LakeSoulVectorSearchExec"),
+        "OFFSET must keep the regular exact scan, plan: {explain}"
+    );
+    let returned = collect_ids(&ctx, &sql).await;
+    let mut expected = brute_force_topk(&vectors, &query, 15);
+    expected.drain(..5);
+    assert_eq!(returned.len(), 10, "returned={returned:?}");
+    assert_eq!(
+        returned, expected,
+        "LIMIT 10 OFFSET 5 must return the exact fifth..fifteenth rows"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sql_vector_search_multi_file_bucket() {
     enable_direct_exact_path();
     // A hash bucket holding several append-only files must still use the

@@ -32,7 +32,9 @@ use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::Expr;
 use futures::{StreamExt, TryStreamExt};
 use lakesoul_common::IndexKind;
-use lakesoul_io::config::{LakeSoulIOConfigBuilder, OPTION_KEY_FILE_FILTER_PUSHDOWN};
+use lakesoul_io::config::{
+    LakeSoulIOConfigBuilder, OPTION_KEY_CDC_COLUMN, OPTION_KEY_FILE_FILTER_PUSHDOWN,
+};
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::index::prefix::derive_index_prefixes;
@@ -853,6 +855,7 @@ async fn search_vector_batch_chunk(
                         shard_identities.get(&buckets[index].0),
                         &pk_schema,
                         primary_keys,
+                        cdc_column,
                         &codec,
                         &keys,
                     )
@@ -1451,6 +1454,7 @@ async fn read_live_keys(
     shard_identity: Option<&VectorShardIdentity>,
     pk_schema: &SchemaRef,
     primary_keys: &[String],
+    cdc_column: &str,
     codec: &KeyCodec,
     keys: &[IndexKey],
 ) -> DFResult<HashSet<IndexKey>> {
@@ -1485,6 +1489,12 @@ async fn read_live_keys(
         .with_prefix(table_prefix.to_string())
         .with_filters(filters)
         .with_option(OPTION_KEY_FILE_FILTER_PUSHDOWN, "true");
+    if !cdc_column.is_empty() {
+        // Tombstones of a CDC table are ordinary rows in the files: without
+        // the merge's change-column predicate the verification read counts a
+        // deleted key as live and the batch resurrects it.
+        builder = builder.with_option(OPTION_KEY_CDC_COLUMN, cdc_column.to_string());
+    }
     if let Some(identity) = shard_identity {
         builder = builder.with_option(
             OPTION_KEY_VECTOR_SHARD_IDENTITY,

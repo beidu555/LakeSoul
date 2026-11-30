@@ -176,6 +176,18 @@ fn detect(
         LogicalPlan::Sort(sort) => sort,
         _ => return None,
     };
+    // An OFFSET changes which slice of the ordered rows the plan returns.
+    // The marker only describes the candidate window (top_k rows), and the
+    // index-only path drops the sort/limit above the scan, so rewriting here
+    // would silently return the first `fetch` rows instead of the offset
+    // slice. Leave OFFSET plans to the regular exact scan.
+    if limit
+        .skip
+        .as_ref()
+        .is_some_and(|skip| !matches!(fetch_value(Some(skip)), Some(0)))
+    {
+        return None;
+    }
     // The optimizer may merge the limit into the Sort node as a fetch.
     let top_k = sort.fetch.or_else(|| fetch_value(limit.fetch.as_deref()))?;
     if top_k == 0 {

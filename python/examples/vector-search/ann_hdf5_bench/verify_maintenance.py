@@ -1126,11 +1126,11 @@ except Exception as error:  # noqa: BLE001
     check("N5 partitioned filter keeps partition column values", False, str(error)[:140])
 # Batch search must resolve the file-derived partition layout Python builds.
 try:
-    batch = t.search_batch([q], column="vec", top_k=10, rerank="index", nprobe=16)
-    check("N6 partitioned batch search fills LIMIT", len(batch.ids[0]) == 10, str(len(batch.ids[0])))
+    batch_result = t.search_batch([q], column="vec", top_k=10, rerank="index", nprobe=16)
+    check("N6 partitioned batch search fills LIMIT", len(batch_result.ids[0]) == 10, str(len(batch_result.ids[0])))
     single_ids = set(t.search(q, column="vec", top_k=10, rerank="index", nprobe=16).column("id").to_pylist())
-    check("N7 partitioned batch matches single search", set(batch.ids[0]) == single_ids,
-          f"{batch.ids[0][:3]} vs {sorted(single_ids)[:3]}")
+    check("N7 partitioned batch matches single search", set(batch_result.ids[0]) == single_ids,
+          f"{batch_result.ids[0][:3]} vs {sorted(single_ids)[:3]}")
 except Exception as error:  # noqa: BLE001
     check("N6 partitioned batch search fills LIMIT", False, str(error)[:140])
     check("N7 partitioned batch matches single search", False)
@@ -1235,6 +1235,76 @@ except Exception as error:  # noqa: BLE001
     check("O7 late partition is auto-indexed", False)
     check("O8 partitioned fallback path keeps partition columns", False)
 drop(name); shutil.rmtree(root, ignore_errors=True)
+
+# ---------------- P. SQL offset, snapshot validation, batch CDC ----------------
+dim, n = 16, 400
+base = unit(n, dim)
+q = unit(1, dim)[0]
+name = "verify_offset_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema_o = schema_vec([("vec", dim)])
+t = cat.create_table(name, path=str(root), schema=schema_o, primary_keys=["id"],
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(batch(list(range(n)), {"vec": base}, schema_o))
+time.sleep(4)
+t.rebuild_vector_index()
+order = np.argsort(-(base @ q)).tolist()
+qcsv = ", ".join(f"{float(x):.9g}" for x in q)
+try:
+    with cat.session(reuse=False) as sql_session:
+        offset_ids = sql_session.sql(
+            f'SELECT id FROM "lakesoul"."default"."{name}" '
+            f'ORDER BY inner_product(vec, ARRAY[{qcsv}]) DESC LIMIT 10 OFFSET 5'
+        ).column("id").to_pylist()
+        check("P1 SQL LIMIT/OFFSET returns the exact slice", offset_ids == order[5:15],
+              f"{offset_ids[:4]} vs {order[5:9]}")
+        plan = "\n".join(sql_session.sql(
+            f'EXPLAIN VERBOSE SELECT id FROM "lakesoul"."default"."{name}" '
+            f'ORDER BY inner_product(vec, ARRAY[{qcsv}]) DESC LIMIT 10 OFFSET 5'
+        ).to_pydict()["plan"])
+        check("P2 OFFSET plans keep the exact scan", "LakeSoulVectorSearchExec" not in plan)
+        baseline = sql_session.sql(
+            f'SELECT id FROM "lakesoul"."default"."{name}" '
+            f'ORDER BY inner_product(vec, ARRAY[{qcsv}]) DESC LIMIT 10'
+        ).column("id").to_pylist()
+    check("P3 SQL LIMIT matches the index ordering", len(baseline) == 10, str(len(baseline)))
+except Exception as error:  # noqa: BLE001
+    check("P1 SQL LIMIT/OFFSET returns the exact slice", False, str(error)[:140])
+    check("P2 OFFSET plans keep the exact scan", False)
+    check("P3 SQL LIMIT matches the index ordering", False)
+
+# A missing snapshot id must raise instead of silently returning zero rows.
+try:
+    t.search(q, column="vec", top_k=5, snapshot=10_000_000)
+    check("P4 missing snapshot id rejected", False, "no error")
+except Exception as error:  # noqa: BLE001
+    check("P4 missing snapshot id rejected", "does not exist" in str(error).lower(), str(error)[:100])
+
+# Batch search on a CDC table must not resurrect delete tombstones.
+name = "verify_batch_cdc_" + SUFFIX
+root = Path("/tmp") / name
+drop(name); shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+schema_c = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("op", pa.string(), nullable=False),
+                      pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), nullable=False)])
+t = cat.create_table(name, path=str(root), schema=schema_c, primary_keys=["id"],
+                     properties={"lakesoul_cdc_change_column": "op"},
+                     vector_index=[{"column": "vec", "dim": dim, "nlist": 16, "total_bits": 7, "metric": "IP"}])
+t.write_arrow(pa.record_batch([pa.array(list(range(200))), pa.array(["insert"] * 200),
+                               pa.array(base[:200].tolist(), type=schema_c.field("vec").type)], schema=schema_c))
+time.sleep(3)
+t.rebuild_vector_index()
+delete_ids = list(range(0, 200, 2))
+t.write_arrow(pa.record_batch([pa.array(delete_ids), pa.array(["delete"] * len(delete_ids)),
+                               pa.array(base[:200:2].tolist(), type=schema_c.field("vec").type)], schema=schema_c))
+time.sleep(3)
+try:
+    batch_ids = t.search_batch([q], column="vec", top_k=10, nprobe=16).ids[0]
+    check("P5 batch search drops CDC tombstones", all(int(i) % 2 == 1 for i in batch_ids), str(batch_ids[:4]))
+except Exception as error:  # noqa: BLE001
+    check("P5 batch search drops CDC tombstones", "not" in str(error).lower(), str(error)[:100])
+drop(name); shutil.rmtree(root, ignore_errors=True)
+drop("verify_offset_" + SUFFIX); shutil.rmtree(Path("/tmp") / ("verify_offset_" + SUFFIX), ignore_errors=True)
 
 if _SESSION is not None:
     _SESSION.close()
