@@ -548,3 +548,57 @@ def test_recreate_vector_index_preserves_configuration(tmp_path) -> None:
     finally:
         cat.drop_table(name, if_exists=True)
         shutil.rmtree(path, ignore_errors=True)
+
+
+def test_create_table_rejects_matrix_rotator_with_unaligned_dim(tmp_path) -> None:
+    """The Matrix rotator needs dim % 16 == 0; fail before build/panic."""
+    cat = _catalog()
+    name = "vec_val_matrix_dim_" + uuid4().hex[:8]
+    path = str(tmp_path / name)
+    dim = 8
+    schema = pa.schema(
+        [
+            pa.field("id", pa.uint64(), False),
+            pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), False),
+        ]
+    )
+    try:
+        with pytest.raises(ValueError, match="multiple of 16"):
+            cat.create_table(
+                name,
+                path=path,
+                schema=schema,
+                primary_keys=["id"],
+                vector_index=[
+                    {
+                        "column": "vec",
+                        "dim": dim,
+                        "nlist": 8,
+                        "total_bits": 7,
+                        "metric": "L2",
+                        "rotator_type": "Matrix",
+                    }
+                ],
+            )
+        _assert_not_created(cat, name)
+        with pytest.raises(ValueError, match="rotator_type"):
+            cat.create_table(
+                name,
+                path=path,
+                schema=schema,
+                primary_keys=["id"],
+                vector_index=[
+                    {
+                        "column": "vec",
+                        "dim": dim,
+                        "nlist": 8,
+                        "total_bits": 7,
+                        "metric": "L2",
+                        "rotator_type": "Bogus",
+                    }
+                ],
+            )
+        _assert_not_created(cat, name)
+    finally:
+        cat.drop_table(name, if_exists=True)
+        shutil.rmtree(path, ignore_errors=True)
