@@ -685,7 +685,15 @@ impl LakeSoulTableProvider {
         })?;
         let mut defaults = HashMap::with_capacity(parsed.len());
         for ((name, data_type), value) in table_partition_cols.iter().zip(parsed) {
-            let value = ScalarValue::try_from_string(value.to_string(), data_type)?;
+            // Validate with the escape-aware parser; the native reader applies
+            // the same decoding when it materializes the default column.
+            lakesoul_io::helpers::into_scalar_value(value, data_type).map_err(
+                |error| {
+                    DataFusionError::Execution(format!(
+                        "partition value {value:?}: {error}"
+                    ))
+                },
+            )?;
             defaults.insert(name.clone(), value.to_string());
         }
         Ok(defaults)
@@ -1757,7 +1765,13 @@ impl LakeSoulTableProvider {
                 .flatten()
                 .zip(self.table_partition_cols())
                 .map(|(parsed, (_, datatype))| {
-                    ScalarValue::try_from_string(parsed.to_string(), datatype)
+                    lakesoul_io::helpers::into_scalar_value(parsed, datatype).map_err(
+                        |error| {
+                            DataFusionError::Execution(format!(
+                                "partition value {parsed:?}: {error}"
+                            ))
+                        },
+                    )
                 })
                 .collect::<Result<Vec<_>, DataFusionError>>()?;
 
@@ -1844,7 +1858,13 @@ impl LakeSoulTableProvider {
                 .flatten()
                 .zip(self.table_partition_cols())
                 .map(|(parsed, (_, datatype))| {
-                    ScalarValue::try_from_string(parsed.to_string(), datatype)
+                    lakesoul_io::helpers::into_scalar_value(parsed, datatype).map_err(
+                        |error| {
+                            DataFusionError::Execution(format!(
+                                "partition value {parsed:?}: {error}"
+                            ))
+                        },
+                    )
                 })
                 .collect::<Result<Vec<_>, DataFusionError>>()?;
             let files: Vec<PartitionedFile> = object_metas
