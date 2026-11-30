@@ -2150,6 +2150,11 @@ pub async fn maintain_indexes(
     let vector_client = Arc::clone(client);
     let text_client = Arc::clone(client);
     let vector_config_count = configs.len();
+    // Balanced tables build their index in the background worker; their
+    // in-process attempt is best-effort.  A normal table's write must still
+    // fail when its index maintenance fails, exactly as before the vector
+    // maintenance work (the index is not optional for those tables).
+    let balanced_maintenance = balanced_table_id.is_some();
     let vector_build = async {
         if vector_deferred || configs.is_empty() || primary_keys.is_empty() {
             return Ok(0usize);
@@ -2267,13 +2272,19 @@ pub async fn maintain_indexes(
     ));
     let (vector_built, text_built) = tokio::join!(vector_build, text_build);
     if let Err(error) = vector_built {
-        // This optional vector callback runs AFTER Native DATA publication.
-        // Parse/build/pin/claim failures defer only the derived index; manual
-        // vector build APIs still expose their original errors to their caller.
-        warn!(
-            table_name,
-            "optional vector maintenance deferred after data commit: {error}"
-        );
+        if balanced_maintenance {
+            // Balanced mode publishes the data now and lets the worker finish
+            // the index, so an in-process maintenance failure only defers the
+            // derived index.
+            warn!(
+                table_name,
+                "balanced vector maintenance deferred after data commit: {error}"
+            );
+        } else {
+            // Preserve the native write contract: index maintenance runs after
+            // the data commit but a failure still fails the write.
+            return Err(error);
+        }
     }
     text_built?;
     Ok(())
