@@ -126,7 +126,7 @@ def _native_multi_search_frame(
 ) -> Any | None:
     """Weighted multi-column fusion through the native session, or None."""
     engine = _native_session_engine()
-    if engine is None or with_distance:
+    if engine is None:
         return None
     session_class, table_type = engine
     if not isinstance(table, table_type):
@@ -155,6 +155,10 @@ def _native_multi_search_frame(
                 (pk_column, *[column for column, _, _ in resolved], *extra_columns)
             )
         select_list = ", ".join(table._sql_identifier(name) for name in selected)
+        if with_distance:
+            select_list += (
+                f", ({expr}) AS {table._sql_identifier(_DISTANCE_COLUMN)}"
+            )
         table_ref = (
             f'"lakesoul".{table._sql_identifier(table.namespace)}.'
             f"{table._sql_identifier(table.name)}"
@@ -543,11 +547,41 @@ def multi_vector_search(
             reader_options=reader_options
         )
     dataframe = scan.to_daft()
-    fused = None
-    for column, query, weight in resolved:
-        term = _exact_distance_udf(col(column), query, "L2") * weight
-        fused = term if fused is None else fused + term
+    # Evaluate each weighted term as its own column and add them afterwards.
+    # Putting several calls of the same UDF into one expression tree made
+    # Daft reuse the first call's result for every call once the scan carried
+    # vector_search_requests (the fused distance became
+    # (sum of weights) * distance(first column)). Separate columns are
+    # evaluated independently and produce the documented weighted sum.
+    term_columns = []
+    for index, (column, query, weight) in enumerate(resolved):
+        term_column = f"__lakesoul_fusion_term_{index}"
+        term_columns.append(term_column)
+        dataframe = dataframe.with_column(
+            term_column, _exact_distance_udf(col(column), query, "L2") * weight
+        )
+    fused = col(term_columns[0])
+    for term_column in term_columns[1:]:
+        fused = fused + col(term_column)
     dataframe = dataframe.with_column(_DISTANCE_COLUMN, fused)
+    # Materialize the UDF results before sorting: Daft's plan optimizer inlines
+    # the staged columns back into a single expression above the sort, which
+    # re-triggers the UDF reuse bug (the distance collapses to the first
+    # column). The native session path above avoids this entirely; this is the
+    # fallback for callers without the native engine.
+    if term_columns:
+        dataframe = daft.from_arrow(
+            dataframe.select(
+                *[col(name) for name in _dedup_columns(
+                    (
+                        pk_column,
+                        *(column for column, _, _ in resolved),
+                        *extra_columns,
+                        _DISTANCE_COLUMN,
+                    )
+                )]
+            ).to_arrow()
+        )
     dataframe = dataframe.sort(_DISTANCE_COLUMN).limit(top_k)
     if with_distance:
         return dataframe

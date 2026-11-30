@@ -565,3 +565,19 @@ A deeper pass over the SQL/batch/API surface found three more correctness gaps:
     applies the CDC filter, and the verification suite checks a mixed
     insert/delete table (five new P checks, including SQL OFFSET and the invalid
     snapshot).
+
+A focused retrieval-quality pass found one more vector-search defect:
+
+20. **Multi-column fusion reported the wrong distance with `with_distance=True`.**
+    The legacy Daft fusion evaluates one exact-distance UDF per column; when
+    the plan was sorted on the fused column, Daft inlined the staged terms and
+    reused the first UDF result, so the reported fused distance collapsed to
+    `(sum of weights) x distance(first column)`. The native fusion path now
+    computes the weighted distance in its SQL (and is used when
+    `with_distance=True`); the legacy fallback materializes the per-column terms
+    before sorting. The existing fusion test had used the same vectors in both
+    columns, so a new regression test uses two distinct vector columns.
+
+The retrieval matrix (exact re-rank at full probe, filtered/partitioned/
+multi-bucket/multi-file exactness, batch, multi-column, fusion, incremental
+insert/upsert, duplicates, `nlist=1`, `top_k>rows`) passes 32/32 checks.
