@@ -478,3 +478,73 @@ def test_create_table_folds_mixed_case_vector_index_column(tmp_path) -> None:
     finally:
         cat.drop_table(name, if_exists=True)
         shutil.rmtree(path, ignore_errors=True)
+
+
+def test_recreate_vector_index_preserves_configuration(tmp_path) -> None:
+    """Recreating an index keeps its metric/build parameters unless overridden."""
+    cat = _catalog()
+    name = "vec_recreate_preserve_" + uuid4().hex[:8]
+    path = str(tmp_path / name)
+    dim = 16
+    schema = pa.schema(
+        [
+            pa.field("id", pa.uint64(), False),
+            pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), False),
+        ]
+    )
+    try:
+        table = cat.create_table(
+            name,
+            path=path,
+            schema=schema,
+            primary_keys=["id"],
+            vector_index=[
+                {
+                    "column": "vec",
+                    "dim": dim,
+                    "nlist": 8,
+                    "total_bits": 3,
+                    "metric": "IP",
+                    "rotator_type": "Matrix",
+                    "seed": 7,
+                    "use_faster_config": False,
+                }
+            ],
+        )
+        rng = np.random.default_rng(11)
+        values = rng.random((20, dim), dtype=np.float32)
+        table.write_arrow(
+            pa.record_batch(
+                [
+                    pa.array(range(20), type=pa.uint64()),
+                    pa.FixedSizeListArray.from_arrays(
+                        pa.array(values.flatten(), type=pa.float32()), dim
+                    ),
+                ],
+                schema=schema,
+            )
+        )
+        import time
+
+        time.sleep(4)
+        table.rebuild_vector_index()
+        before = table._vector_configs()[0]
+
+        table.recreate_vector_index(column="vec", dim=dim)
+        preserved = table._vector_configs()[0]
+        assert preserved["metric"] == "IP", preserved
+        assert preserved["total_bits"] == 3, preserved
+        assert preserved["rotator_type"] == "Matrix", preserved
+        assert preserved["seed"] == 7, preserved
+        assert preserved["use_faster_config"] is False, preserved
+        assert preserved["nlist"] == before["nlist"], preserved
+
+        table.recreate_vector_index(
+            column="vec", dim=dim, nlist=8, metric="L2", total_bits=7
+        )
+        overridden = table._vector_configs()[0]
+        assert overridden["metric"] == "L2", overridden
+        assert overridden["total_bits"] == 7, overridden
+    finally:
+        cat.drop_table(name, if_exists=True)
+        shutil.rmtree(path, ignore_errors=True)

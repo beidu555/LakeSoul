@@ -2016,26 +2016,41 @@ class LakeSoulTable:
         *,
         column: str,
         dim: int,
-        nlist: int = 1024,
-        total_bits: int = 7,
-        metric: str = "L2",
-        rotator_type: str = "FhtKac",
-        seed: int = 42,
-        use_faster_config: bool = True,
+        nlist: int | None = None,
+        total_bits: int | None = None,
+        metric: str | None = None,
+        rotator_type: str | None = None,
+        seed: int | None = None,
+        use_faster_config: bool | None = None,
         partition_desc: str | None = None,
         partitions: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Re-declare and rebuild a dropped vector index."""
+        """Re-declare and rebuild a dropped vector index.
+
+        Parameters left as ``None`` keep the current declaration's value (for
+        example an ``IP`` index stays ``IP`` instead of silently becoming
+        ``L2``).  When no declaration exists (the drop removed it), the usual
+        defaults apply.
+        """
+        folded_column = _case_fold_identifier(column)
+        existing = self._vector_config_for(folded_column) or {}
+        def keep(value: Any, key: str, default: Any) -> Any:
+            return value if value is not None else existing.get(key, default)
+
         config = {
-            "column": column,
+            "column": folded_column,
             "dim": dim,
-            "nlist": nlist,
-            "total_bits": total_bits,
-            "metric": metric,
-            "rotator_type": rotator_type,
-            "seed": seed,
-            "use_faster_config": use_faster_config,
+            "nlist": int(keep(nlist, "nlist", 1024)),
+            "total_bits": int(keep(total_bits, "total_bits", 7)),
+            "metric": keep(metric, "metric", "L2"),
+            "rotator_type": keep(rotator_type, "rotator_type", "FhtKac"),
+            "seed": int(keep(seed, "seed", 42)),
+            "use_faster_config": bool(keep(use_faster_config, "use_faster_config", True)),
         }
+        if "rebuild_mode" in existing:
+            config["rebuild_mode"] = existing["rebuild_mode"]
+        if "max_delta_ratio" in existing:
+            config["max_delta_ratio"] = existing["max_delta_ratio"]
         self.declare_vector_index([config])
         return self.rebuild_vector_index(
             column=column,
