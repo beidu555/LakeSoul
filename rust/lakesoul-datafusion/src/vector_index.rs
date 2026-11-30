@@ -288,6 +288,20 @@ pub fn validate_vector_index_configs(
                 config.params.total_bits
             );
         }
+        let rotator = config.params.rotator_type.to_uppercase();
+        if !matches!(rotator.as_str(), "FHTKAC" | "FHT" | "MATRIX") {
+            bail!(
+                "vector index column '{column}': rotator_type must be 'FhtKac' or 'Matrix'                  (got {})",
+                config.params.rotator_type
+            );
+        }
+        if rotator == "MATRIX" && config.params.dim % 16 != 0 {
+            // The Matrix rotator's SIMD kernel requires an aligned dimension.
+            bail!(
+                "vector index column '{column}': rotator_type 'Matrix' requires dim to be                  a multiple of 16 (got {})",
+                config.params.dim
+            );
+        }
         let Some(column_index) = schema.index_of(column).ok() else {
             bail!("vector index column '{column}' not found in table schema");
         };

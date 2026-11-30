@@ -637,3 +637,15 @@ declaring an index on a populated table, distributed thread search (1/2/4
 workers, filters, IP, no-partition fallback, validation), fusion after
 appends, batch after incremental maintenance, and CDC deletes followed by a
 rebuild.
+
+A final build-configuration probe found one robustness defect:
+
+24. **`rotator_type="Matrix"` with a dimension not divisible by 16 crashed
+    the build instead of failing validation.** The Matrix rotator's SIMD
+    kernel requires an aligned dimension; with `dim=8/12/24` the native build
+    raised a PyO3 `PanicException` (bits 3/7) or a generic "vector task
+    failed" error (bits 1). `create_table`/`declare_vector_index` now reject
+    that combination (and unknown rotator names) with a clear `ValueError`
+    before any metadata or build starts; the native validator checks it too.
+    The FhtKac rotator still accepts arbitrary dimensions (its padding handles
+    them).

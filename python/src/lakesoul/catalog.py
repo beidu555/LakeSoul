@@ -2005,6 +2005,7 @@ class LakeSoulTable:
             config = dict(config)
             config["column"] = _case_fold_identifier(config["column"])
             folded.append(config)
+        _validate_vector_index_configs(folded, self.schema, self.primary_keys)
         _declare(self.name, self.namespace, folded)
         self._table_info = self._catalog.table(
             self.name, namespace=self.namespace
@@ -3091,6 +3092,19 @@ def _validate_vector_index_configs(
             raise ValueError(
                 f"vector index column '{column}': total_bits must be 1, 3 or 7 "
                 f"(got {cfg.get('total_bits')})"
+            )
+        rotator = str(cfg.get("rotator_type", "FhtKac")).upper()
+        if rotator not in ("FHTKAC", "FHT", "MATRIX"):
+            raise ValueError(
+                f"vector index column '{column}': rotator_type must be 'FhtKac' "
+                f"or 'Matrix' (got {cfg.get('rotator_type')!r})"
+            )
+        if rotator == "MATRIX" and int(cfg["dim"]) % 16 != 0:
+            # The Matrix rotator's SIMD kernel asserts an aligned dimension;
+            # reject it here instead of letting the native build panic.
+            raise ValueError(
+                f"vector index column '{column}': rotator_type 'Matrix' "
+                f"requires dim to be a multiple of 16 (got {cfg['dim']})"
             )
 
 
