@@ -619,3 +619,21 @@ rejection, rotator/seed/faster-config variants, 16 hash buckets, concurrent
 rebuild/drop during search, batch chunking, index-distance ordering and filter
 selectivity. The candidate-widening cap for very selective exact filters is
 tunable with `LAKESOUL_VECTOR_FILTER_MAX_OVERFETCH` (raised it fills the page).
+
+Another API-level retrieval defect surfaced:
+
+23. **`recreate_vector_index` silently reset the index configuration.**
+    It always declared `metric="L2"`, `total_bits=7`, `rotator_type="FhtKac"`,
+    `seed=42`, `use_faster_config=True`; recreating an `IP` index (or one with
+    3-bit / Matrix / a custom seed) therefore changed the metric and build
+    parameters behind the caller's back. The parameters now default to the
+    existing declaration's values (explicit arguments still override), and a
+    regression test recreates an IP/3-bit/Matrix/seed-7 index and checks every
+    surviving field.
+
+Incremental/maintenance/distributed retrieval checks also pass (28/28):
+incremental appends without an explicit rebuild, repeated full overwrites,
+declaring an index on a populated table, distributed thread search (1/2/4
+workers, filters, IP, no-partition fallback, validation), fusion after
+appends, batch after incremental maintenance, and CDC deletes followed by a
+rebuild.
