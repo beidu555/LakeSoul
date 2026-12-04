@@ -42,7 +42,7 @@ use lakesoul_io::pk_locator::{PrefixMatch, VectorBlockSource};
 use lakesoul_io::reader::{LakeSoulReader, SyncSendableMutableLakeSoulReader};
 use lakesoul_io::vector::search::{
     LoadedShard, OPTION_KEY_VECTOR_SHARD_IDENTITY, VectorHit, VectorShardIdentity,
-    cached_typed_shard_for_store, load_typed_shard,
+    cached_typed_shard_for_store, load_typed_shard_with_strategy,
 };
 use lakesoul_metadata::index_catalog::{
     IndexCommitView, VectorCatalog, VectorSegmentEntry,
@@ -652,6 +652,16 @@ async fn search_vector_batch_chunk(
     // index mutations, no CDC change column (the table cannot hold delete
     // tombstones) and no active file that the commit does not list.
     let force_verify = std::env::var("LAKESOUL_VECTOR_BATCH_FORCE_VERIFY").is_ok();
+    let prefer_lazy = whole_table_prefer_lazy(
+        buckets
+            .iter()
+            .filter_map(|(prefix, _)| {
+                views
+                    .get(prefix)
+                    .and_then(Option::as_ref)
+                    .map(|view| view.as_ref())
+            }),
+    );
     let mut shards: Vec<LoadedShard> = Vec::with_capacity(buckets.len());
     let mut shard_skip: Vec<bool> = Vec::with_capacity(buckets.len());
     let mut shard_files: Vec<Vec<String>> = Vec::with_capacity(buckets.len());
@@ -686,7 +696,7 @@ async fn search_vector_batch_chunk(
                 // handing it over avoids serializing a thousand entries per
                 // bucket and parsing them back on every batch.
                 let segments = segment_entries(view.as_ref());
-                load_typed_shard(
+                load_typed_shard_with_strategy(
                     store,
                     prefix,
                     view.commit_id,
@@ -696,6 +706,7 @@ async fn search_vector_batch_chunk(
                     view.mutation_head.as_deref(),
                     view.mutation_records,
                     expected_key_kind,
+                    prefer_lazy,
                 )
                 .await
                 .map_err(|error| {
@@ -1427,6 +1438,49 @@ fn pk_only_schema(schema: &SchemaRef, primary_keys: &[String]) -> DFResult<Schem
 }
 
 /// The typed segment entries of a vector index view.
+/// Total serialized index bytes of a set of resolved index views.
+///
+/// Used by the whole-table eager/lazy decision and the query admission check;
+/// it reads only catalog metadata, never the index files.
+pub(crate) fn total_index_bytes<'a>(
+    views: impl Iterator<Item = &'a IndexCommitView<VectorSegmentEntry>>,
+) -> u64 {
+    views
+        .map(|view| view.segments.iter().map(|segment| segment.file_size).sum::<u64>())
+        .sum()
+}
+
+/// Whole-table eager/lazy preference: eager only when the projected eager RSS
+/// fits the hot (L1) budget with headroom.
+///
+/// This never changes query semantics: lazy and eager probe the same clusters
+/// and return the same rows; the user's `LAKESOUL_VECTOR_LAZY_INDEX=0/1`
+/// override is applied later by the loader.
+pub(crate) fn whole_table_prefer_lazy<'a>(
+    views: impl Iterator<Item = &'a IndexCommitView<VectorSegmentEntry>>,
+) -> Option<bool> {
+    prefer_lazy_for_total(total_index_bytes(views))
+}
+
+/// Same decision from an already-computed total.
+pub(crate) fn prefer_lazy_for_total(total_index_bytes: u64) -> Option<bool> {
+    if total_index_bytes == 0 {
+        return None;
+    }
+    let config = lakesoul_vector::cache_config::config();
+    // Eager is only useful when BOTH the loaded-index footprint fits the
+    // vector budget and the whole snapshot fits the snapshot cache; otherwise
+    // the snapshot cache rejects the entry and every query pays metadata/lease
+    // overhead again (~0.5-1 s) on top of the resident index.
+    let eager_budget = config
+        .eager_index_budget()
+        .min(config.snapshot_bytes());
+    Some(lakesoul_vector::estimate::auto_should_use_lazy(
+        total_index_bytes,
+        eager_budget,
+    ))
+}
+
 pub(crate) fn segment_entries(
     view: &IndexCommitView<VectorSegmentEntry>,
 ) -> Vec<SegmentEntry> {

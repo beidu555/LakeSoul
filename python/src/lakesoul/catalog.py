@@ -10,6 +10,7 @@ import logging
 import numbers
 import os
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -548,6 +549,20 @@ class LakeSoulCatalog:
             props["hashBucketNum"] = str(hash_bucket_num)
         elif normalized_primary_keys and "hashBucketNum" not in props:
             props["hashBucketNum"] = "4"
+
+        # A deferred declaration starts without an index.  Mark it explicitly
+        # unavailable (as the DataFusion `CREATE TABLE` path does) so the
+        # planner cannot push an `ORDER BY <distance> LIMIT k` query into a
+        # vector index that has not been built yet; the explicit build drivers
+        # publish `vector_index_available = true` once the shards are committed.
+        if _index.configured_index_kinds(props):
+            maintenance = props.get("vector_index_maintenance")
+            if (
+                isinstance(maintenance, str)
+                and maintenance.lower() == "deferred"
+                and "vector_index_available" not in props
+            ):
+                props["vector_index_available"] = False
 
         # Fail before creating any metadata: every configured index is
         # validated against the schema and the primary keys.
@@ -1270,6 +1285,90 @@ class LakeSoulTable:
             if alias is not None:
                 query_session.unregister(alias)
 
+    def warmup_vector_index(
+        self,
+        *,
+        column: str | None = None,
+        query: Sequence[float] | None = None,
+        nprobe: int = 16,
+        session: LakeSoulSession | None = None,
+    ) -> dict[str, Any]:
+        """Warm this table's vector index into the session caches.
+
+        Runs one real search with a small ``nprobe`` (default 16) and discards
+        the rows: it resolves the snapshot, loads the selector/shard index and
+        fills the lazy cluster/snapshot caches, so the first user query does not
+        pay the cold-load cost. The warmup uses the same engine and parameters
+        as :meth:`search`; it never changes the index or any query semantics.
+
+        Args:
+            column: Vector column; defaults to the first declared index column.
+            query: Optional query vector; defaults to zeros with the index dim.
+            nprobe: Clusters probed during warmup (small on purpose).
+            session: Session to warm; defaults to the catalog's session.
+
+        Returns:
+            ``{"status": "ok", "column": ..., "dim": ..., "latency_ms": ...}``.
+        """
+        configs: list[dict[str, Any]] = []
+        raw_configs = self.properties.get("vector_index_columns")
+        if raw_configs:
+            try:
+                parsed = json.loads(raw_configs) if isinstance(raw_configs, str) else raw_configs
+                if isinstance(parsed, dict):
+                    parsed = [parsed]
+                if isinstance(parsed, list):
+                    configs = [item for item in parsed if isinstance(item, dict)]
+            except (TypeError, ValueError):
+                configs = []
+        if column is None:
+            if not configs:
+                raise ValueError(
+                    "table has no vector index column; pass column explicitly"
+                )
+            column = str(configs[0].get("column"))
+        dim: int | None = None
+        for config in configs:
+            if str(config.get("column")) == column:
+                try:
+                    dim = int(config["dim"])
+                except (KeyError, TypeError, ValueError):
+                    dim = None
+        if dim is None:
+            field = self.schema.field(column)
+            field_type = field.type
+            if pa.types.is_fixed_size_list(field_type):
+                dim = field_type.list_size
+            elif pa.types.is_list(field_type) or pa.types.is_large_list(field_type):
+                raise ValueError(
+                    f"cannot infer the dimension of vector column {column!r}; "
+                    "pass query explicitly"
+                )
+            else:
+                raise ValueError(
+                    f"column {column!r} is not a fixed-size vector column"
+                )
+        warmup_query = (
+            [float(value) for value in query]
+            if query is not None
+            else [0.0] * int(dim)
+        )
+        started = time.perf_counter()
+        self.search(
+            warmup_query,
+            column=column,
+            top_k=1,
+            rerank="index",
+            nprobe=nprobe,
+            session=session,
+        )
+        return {
+            "status": "ok",
+            "column": column,
+            "dim": int(dim),
+            "latency_ms": round((time.perf_counter() - started) * 1000.0, 1),
+        }
+
     @staticmethod
     def _identifier_pattern(name: str) -> str:
         escaped = re.escape(str(name))
@@ -1417,7 +1516,7 @@ class LakeSoulTable:
                     )
         requested_nprobe = nprobe if nprobe is not None else query_session.nprobe
         exact = rerank == "exact"
-        overfetch = 10 if exact_overfetch is None else int(exact_overfetch)
+        overfetch = 2 if exact_overfetch is None else int(exact_overfetch)
         if overfetch < 1:
             raise ValueError("exact_overfetch must be >= 1")
         if batch_size < 0:

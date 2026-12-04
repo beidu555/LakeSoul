@@ -1805,6 +1805,60 @@ impl LakeSoulTableProvider {
     /// partition version is cached: the version is immutable once published,
     /// so a warm vector query only pays the (cheap) partition-info query
     /// instead of re-issuing the data-file query and one HEAD per file.
+    /// Object metas for one partition's data files from the metadata client.
+    ///
+    /// The vector scan only needs `(location, size)`; the generic listing path
+    /// issues one HEAD per data file (`listing_partition_info`) to learn the
+    /// same size.  A 10M table ingested in 50k-row commits has ~3200 data
+    /// files: 3200 HEADs (8-way concurrency) took **151 s** inside query plan
+    /// setup, which dominated every cold vector query.  The catalog already
+    /// records the size/modification time, so build the metas locally and fall
+    /// back to HEAD only when a legacy row has no recorded size.
+    async fn vector_scan_file_metas(
+        &self,
+        partition: &PartitionInfo,
+    ) -> Result<Option<Vec<object_store::ObjectMeta>>> {
+        let infos = self
+            .client()
+            .get_data_file_infos_of_single_partition(partition)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if infos.iter().any(|info| info.size <= 0) {
+            return Ok(None);
+        }
+        let mut metas = Vec::with_capacity(infos.len());
+        for info in infos {
+            let url = url::Url::parse(&info.path).map_err(|error| {
+                DataFusionError::Execution(format!(
+                    "data file path {:?}: {error}",
+                    info.path
+                ))
+            })?;
+            let location = object_store::path::Path::from_url_path(url.path())
+                .map_err(|error| {
+                    DataFusionError::Execution(format!(
+                        "data file path {:?}: {error}",
+                        info.path
+                    ))
+                })?;
+            let last_modified = chrono::DateTime::from_timestamp_millis(
+                info.modification_time,
+            )
+            .unwrap_or_else(|| {
+                chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0)
+                    .expect("unix epoch is a valid timestamp")
+            });
+            metas.push(object_store::ObjectMeta {
+                location,
+                last_modified,
+                size: info.size as u64,
+                e_tag: None,
+                version: None,
+            });
+        }
+        Ok(Some(metas))
+    }
+
     async fn list_files_for_vector_scan<'a>(
         &'a self,
         ctx: &'a SessionState,
@@ -1845,11 +1899,18 @@ impl LakeSoulTableProvider {
                 continue;
             }
             let (partition, object_metas) =
-                listing_partition_info(partition, store.as_ref(), self.client())
+                match self.vector_scan_file_metas(&partition).await? {
+                    Some(object_metas) => (partition, object_metas),
+                    None => listing_partition_info(
+                        partition,
+                        store.as_ref(),
+                        self.client(),
+                    )
                     .await
                     .map_err(|report| {
                         report.attach(self.table_info().table_name.clone())
-                    })?;
+                    })?,
+                };
             let cols = self.table_partition_cols().iter().map(|x| x.0.as_str());
             let parsed =
                 parse_partitions_for_partition_desc(&partition.partition_desc, cols);

@@ -16,7 +16,7 @@ use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::pk_locator::{PrefixMatch, VectorBlockSource};
 use lakesoul_io::vector::search::{
-    LoadedShard, VectorHit, VectorShardIdentity, load_typed_shard,
+    LoadedShard, VectorHit, VectorShardIdentity, load_typed_shard_with_strategy,
 };
 use lakesoul_metadata::error::LakeSoulMetaDataError;
 use lakesoul_metadata::index_catalog::{IndexReadLeaseGuard, VectorCatalog};
@@ -56,7 +56,7 @@ impl Default for NativeBatchOptions {
             top_k: 10,
             nprobe: 64,
             exact: false,
-            exact_overfetch: 10,
+            exact_overfetch: 2,
             parallelism: 0,
             io_concurrency: 8,
             memory_bytes: DEFAULT_WORK_MEMORY,
@@ -540,6 +540,35 @@ impl NativeBatchSnapshot {
         let store = Arc::clone(&self.store);
         let lease = Arc::clone(&self.lease);
         let key_kind = self.key_kind;
+        // One strategy for the whole batch snapshot: eager only when the total
+        // index fits the L1 budget. Result-neutral (same probes/rows).  A
+        // 10M/16-bucket packed index is ~1.5 GB: eager here materialised every
+        // shard (~33 s per search_batch call on MinIO) and bypassed the lazy
+        // shard cache the single-query path fills.  Above 768 MiB prefer lazy
+        // even when the budget nominally fits, and reuse the process-wide
+        // cached shard (eager or lazy) before loading.
+        let total_index_bytes: u64 = self
+            .descriptor
+            .shards
+            .iter()
+            .flat_map(|shard| shard.segments.iter())
+            .map(|segment| segment.file_size)
+            .sum();
+        let prefer_lazy = if total_index_bytes > 768 * 1024 * 1024 {
+            Some(true)
+        } else {
+            crate::vector_batch::prefer_lazy_for_total(total_index_bytes)
+        };
+        if let Some(cached) = lakesoul_io::vector::search::cached_typed_shard_for_store(
+            &store,
+            &descriptor.index_prefix,
+            descriptor.commit_id,
+            key_kind,
+        )
+        .await
+        {
+            return Ok(cached);
+        }
         self.loaded[index]
             .get_or_try_init(|| async move {
                 tokio::task::spawn_blocking(move || {
@@ -548,10 +577,10 @@ impl NativeBatchSnapshot {
                         // even if its consumer drops the waiting future.
                         let _lease = lease;
                         tokio::select! {
-                            result = load_typed_shard(
+                            result = load_typed_shard_with_strategy(
                                 &store, &descriptor.index_prefix, descriptor.commit_id,
                                 descriptor.version, &descriptor.header, &descriptor.segments,
-                                None, 0, key_kind,
+                                None, 0, key_kind, prefer_lazy,
                             ) => result.map_err(|e| DataFusionError::External(e.into_boxed_error()))?
                                 .ok_or_else(|| DataFusionError::Execution("pinned batch shard cannot load".into())),
                             _ = cancellation_requested(&cancel) => Err(DataFusionError::Execution("batch shard load cancelled".into())),
@@ -571,6 +600,107 @@ impl NativeBatchSnapshot {
         cancel: Arc<AtomicBool>,
     ) -> Result<Vec<Vec<NativeBatchHit>>> {
         options.validate()?;
+        self.lease.ensure_valid().map_err(metadata_error)?;
+        cancelled(&cancel)?;
+        if queries.len() > MAX_BATCH_QUERIES
+            || queries
+                .iter()
+                .any(|q| q.len() != self.dim() || q.iter().any(|v| !v.is_finite()))
+        {
+            return Err(DataFusionError::Plan(
+                "invalid batch query dimensions/values/count".into(),
+            ));
+        }
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let work = self.estimated_work_bytes(queries.len(), options)?;
+        if work > options.memory_bytes {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "batch window needs {work} bytes; budget {}: reduce query_window",
+                options.memory_bytes
+            )));
+        }
+        self.metrics.windows.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .queries
+            .fetch_add(queries.len() as u64, Ordering::Relaxed);
+        let mut per_query: Vec<Vec<(usize, VectorHit)>> = vec![Vec::new(); queries.len()];
+        // Probe shards concurrently: a lazy 10M batch that touches ~half the
+        // clusters used to serialize 16 shard loads, so the first batch call
+        // paid the whole 1.5 GB decode sequentially (~25 s). Shards are
+        // independent, so bounded concurrency only changes wall time; the
+        // per-query merge below keeps the same ranking.
+        let shard_concurrency = std::env::var("LAKESOUL_VECTOR_BATCH_SHARD_CONCURRENCY")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(8)
+            .min(self.descriptor.shards.len().max(1));
+        let shard_results: Vec<(
+            usize,
+            Vec<Vec<VectorHit>>,
+            lakesoul_vector::rabitq::ivf::BatchSearchDiagnostics,
+        )> = futures::stream::iter(0..self.descriptor.shards.len())
+            .map(|i| {
+              let cancel = Arc::clone(&cancel);
+              async move {
+                cancelled(&cancel)?;
+                let shard = self.shard(i, Arc::clone(&cancel)).await?;
+                let input = queries.to_vec();
+                let opts = options.clone();
+                let stop = Arc::clone(&cancel);
+                let lease = Arc::clone(&self.lease);
+                let mut task = tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
+                    let refs: Vec<_> = input.iter().map(Vec::as_slice).collect();
+                    shard
+                        .search_batch_with_options(
+                            &refs,
+                            opts.candidates()?,
+                            opts.nprobe,
+                            &lakesoul_vector::rabitq::ivf::BatchSearchOptions {
+                                query_tile_size: 16,
+                                parallelism: opts.effective_parallelism(),
+                                cancellation: Some(stop),
+                            },
+                        )
+                        .map_err(|e| DataFusionError::External(e.into_boxed_error()))
+                });
+                let (hits, diagnostics) = tokio::select! {
+                    result = &mut task => result.map_err(|e| DataFusionError::Execution(format!("batch probe task: {e}")))??,
+                    _ = self.lease.cancelled() => {
+                        cancel.store(true,Ordering::Release);
+                        let _ = task.await;
+                        return Err(DataFusionError::Execution("batch read lease lost".into()));
+                    }
+                };
+                if hits.len() != queries.len() {
+                    return Err(DataFusionError::Internal(
+                        "batch kernel query count mismatch".into(),
+                    ));
+                }
+                Ok::<_, DataFusionError>((i, hits, diagnostics))
+              }
+            })
+            .buffer_unordered(shard_concurrency)
+            .try_collect()
+            .await?;
+        for (i, hits, diagnostics) in shard_results {
+            self.metrics
+                .cluster_loads
+                .fetch_add(diagnostics.lazy_cluster_loads as u64, Ordering::Relaxed);
+            self.metrics
+                .shared_block_reuses
+                .fetch_add(diagnostics.shared_block_reuses as u64, Ordering::Relaxed);
+            self.metrics
+                .peak_workers
+                .fetch_max(diagnostics.workers as u64, Ordering::Relaxed);
+            self.metrics.shard_probes.fetch_add(1, Ordering::Relaxed);
+            for (out, values) in per_query.iter_mut().zip(hits) {
+                out.extend(values.into_iter().map(|hit| (i, hit)));
+            }
+        }
         self.lease.ensure_valid().map_err(metadata_error)?;
         cancelled(&cancel)?;
         if queries.len() > MAX_BATCH_QUERIES

@@ -277,28 +277,35 @@ impl NativeSession {
         if let Some(partitions) = target_partitions {
             session_config = session_config.with_target_partitions(partitions);
         }
-        let factory =
-            LakeSoulSessionFactory::new(Arc::new(meta_client), &args).map_err(|error| {
-                PyRuntimeError::new_err(format!(
-                    "failed to create the LakeSoul session factory: {error}"
-                ))
-            })?;
-        let factory = match distributed {
-            Some(options) => factory.with_distributed(options),
-            None => factory,
-        };
-        let factory = match target_partitions {
-            Some(partitions) => factory.with_target_partitions(partitions),
-            None => factory,
-        };
-        let ctx = factory
-            .with_session_template(session_config)
-            .create_session(&LakeSoulSessionOptions::default())
-            .map_err(|error| {
-                PyRuntimeError::new_err(format!(
-                    "failed to create the LakeSoul query session: {error}"
-                ))
-            })?;
+        // Distributed session setup installs a worker resolver and may log
+        // through pyo3-log; running it while this thread holds the GIL can
+        // deadlock (the logging thread waits for the GIL). Build the session
+        // outside the GIL, exactly like the metadata client above.
+        let ctx = py
+            .detach(move || {
+                let factory =
+                    LakeSoulSessionFactory::new(Arc::new(meta_client), &args)
+                        .map_err(|error| {
+                            format!(
+                                "failed to create the LakeSoul session factory: {error}"
+                            )
+                        })?;
+                let factory = match distributed {
+                    Some(options) => factory.with_distributed(options),
+                    None => factory,
+                };
+                let factory = match target_partitions {
+                    Some(partitions) => factory.with_target_partitions(partitions),
+                    None => factory,
+                };
+                factory
+                    .with_session_template(session_config)
+                    .create_session(&LakeSoulSessionOptions::default())
+                    .map_err(|error| {
+                        format!("failed to create the LakeSoul query session: {error}")
+                    })
+            })
+            .map_err(PyRuntimeError::new_err)?;
         // Pinned snapshot views live in their own in-memory catalog: they are
         // per-session query artifacts, not catalog tables, and registering
         // them next to the LakeSoul catalog would hit the metadata write path.

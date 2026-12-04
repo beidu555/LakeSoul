@@ -493,9 +493,12 @@ datafusion::common::extensions_options! {
         /// on a cold (not column-cached) table that read dominates: each
         /// candidate row is a random access into the vector column, so the
         /// candidates are effectively spread over every compression chunk.
-        /// A smaller factor is proportionally faster with lower recall;
-        /// `LAKESOUL_VECTOR_EXACT_OVERFETCH` overrides it per process.
-        pub exact_overfetch: usize, default = 10
+        /// Measured on 10M/nlist=128/bits=1: nprobe=32 already reaches
+        /// recall@10 = 1.0 with 2 candidates per top-k slot, while the former
+        /// default 10 multiplied the random block reads (and exact latency) by
+        /// five.  Lower it further for cheaper/worse, raise it for a wider
+        /// safety net; `LAKESOUL_VECTOR_EXACT_OVERFETCH` overrides per process.
+        pub exact_overfetch: usize, default = 2
     }
 }
 

@@ -78,7 +78,7 @@ fn exact_segment_key(name: &str) -> bool {
         && name
             .rsplit('/')
             .next()
-            .is_some_and(|base| base.starts_with("cluster_") && base.ends_with(".seg"))
+            .is_some_and(|base| (base.starts_with("cluster_") || base.starts_with("pack_")) && base.ends_with(".seg"))
 }
 
 impl IndexCatalog<VectorSegmentEntry> {

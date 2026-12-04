@@ -354,8 +354,13 @@ impl VectorShardIndexBuilder {
         if self.streaming_incremental
             && let Some(base) = self.base.clone()
         {
+            // A delta build only needs files the base index does not cover.
+            // Reading the full active shard list re-indexed every row and made
+            // the delta segment rewrite all cluster data (~2x write
+            // amplification); the base segments carry their coverage.
+            let delta_files = self.delta_input_files();
             let stream = stream_shard_batches(
-                self.file_paths.clone(),
+                delta_files,
                 self.pk_columns.clone(),
                 vec![self.config.column_name.clone()],
                 self.object_store_options
@@ -385,7 +390,8 @@ impl VectorShardIndexBuilder {
         }
         let read_started = std::time::Instant::now();
         read_timing.begin_read();
-        let read = self.read_batches().await;
+        let delta_files = self.delta_input_files();
+        let read = self.read_batches_for(&delta_files).await;
         read_timing.end_read();
         if let Ok((_, all_batches, _)) = &read {
             read_timing.materialized_batches(all_batches.len());
@@ -957,6 +963,49 @@ impl VectorShardIndexBuilder {
         })
     }
 
+    /// Files of this shard that the current base commit does not cover.
+    ///
+    /// Falls back to every file when there is no base, when the base segment
+    /// list is unreadable, or when legacy segments carry no coverage info -
+    /// correctness first, optimization only when provable.
+    fn delta_input_files(&self) -> Vec<String> {
+        let Some(base) = &self.base else {
+            return self.file_paths.clone();
+        };
+        let Ok(segments) = base.segments_as::<lakesoul_vector::SegmentEntry>() else {
+            return self.file_paths.clone();
+        };
+        let mut covered: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        for segment in &segments {
+            for file in &segment.data_files {
+                covered.insert(file.as_str());
+            }
+        }
+        if covered.is_empty() {
+            return self.file_paths.clone();
+        }
+        self.file_paths
+            .iter()
+            .filter(|file| !covered.contains(file.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    fn read_batches_for<'a>(
+        &'a self,
+        files: &'a [String],
+    ) -> LocalBoxFuture<
+        'a,
+        crate::Result<(
+            Option<KeyCodec>,
+            Vec<IdAndVecBatch>,
+            Vec<lakesoul_vector::IndexKey>,
+        )>,
+    > {
+        Box::pin(Self::read_batches_impl(self, files))
+    }
+
     /// Read the shard's rows and build the key codec from the data schema.
     ///
     /// Return every visible source key too: vector-null updates must mask old
@@ -979,12 +1028,13 @@ impl VectorShardIndexBuilder {
                 Vec<IdAndVecBatch>,
                 Vec<lakesoul_vector::IndexKey>,
             )>,
-        > = Box::pin(Self::read_batches_impl(self));
+        > = Box::pin(Self::read_batches_impl(self, &self.file_paths));
         future
     }
 
     async fn read_batches_impl(
         &self,
+        files: &[String],
     ) -> crate::Result<(
         Option<KeyCodec>,
         Vec<IdAndVecBatch>,
@@ -994,7 +1044,7 @@ impl VectorShardIndexBuilder {
         let dim = self.config.dim;
 
         let batches = read_shard_batches(
-            &self.file_paths,
+            files,
             &self.pk_columns,
             std::slice::from_ref(&vec_col),
             &self.object_store_options,
