@@ -35,6 +35,7 @@ pub mod text_index;
 pub mod tpch;
 pub mod udf;
 pub mod vector_batch;
+pub mod vector_budget;
 pub mod vector_consolidation;
 pub mod vector_gc;
 pub mod vector_gc_engine;

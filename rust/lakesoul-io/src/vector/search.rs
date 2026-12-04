@@ -121,6 +121,57 @@ impl Drop for ShardLoadTimer<'_> {
     }
 }
 
+/// Maximum number of vector index shards that may be materialized from object
+/// storage at the same time.
+///
+/// Eager loading materializes a shard's whole index in memory (over 400 MB per
+/// bucket for a 10M-row, 768-dim table).  A query that probes every bucket runs
+/// one loader per bucket; without a bound the process allocates
+/// `buckets × shard_bytes` simultaneously, which is exactly what OOM-killed the
+/// 16-bucket session query on a 6.8 GiB host.  `LAKESOUL_VECTOR_INDEX_LOAD_CONCURRENCY`
+/// overrides the default.  Keep this small enough for the host's RAM, but above
+/// one so cold multi-shard loads still overlap their network I/O.
+fn index_load_concurrency() -> usize {
+    static PERMITS: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("LAKESOUL_VECTOR_INDEX_LOAD_CONCURRENCY")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(2)
+    });
+    *PERMITS
+}
+
+/// Concurrency for *opening* lazy shards (directory-only loads).
+///
+/// A lazy open materializes only the centroid directory (a few MB per shard)
+/// and no cluster payloads, so it does not carry the eager-loader OOM risk.
+/// Bounding it at two waves of sixteen serialized the directory reads of a
+/// 16-bucket query into 8 waves (~10 s cold on MinIO); opening up to 32 shards
+/// concurrently cuts that to one wave while keeping memory tiny.
+fn lazy_open_concurrency() -> usize {
+    static PERMITS: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("LAKESOUL_VECTOR_LAZY_OPEN_CONCURRENCY")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(32)
+    });
+    *PERMITS
+}
+
+fn lazy_open_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
+        LazyLock::new(|| tokio::sync::Semaphore::new(lazy_open_concurrency()));
+    &SEMAPHORE
+}
+
+fn index_load_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
+        LazyLock::new(|| tokio::sync::Semaphore::new(index_load_concurrency()));
+    &SEMAPHORE
+}
+
 async fn measure_shard_load<T>(
     observer: Option<ShardLoadObserver<'_>>,
     event: fn(Duration) -> VectorShardLoadEvent,
@@ -406,6 +457,15 @@ async fn load_shard(
             let mutation_head = mutation_head.map(str::to_owned);
             let observe = observer;
             async move {
+                // Bound concurrent materializations: see `index_load_concurrency`.
+                // The permit is held for the whole load (including the object
+                // store reads) and released when the shard is assembled.
+                let _load_permit =
+                    index_load_semaphore().acquire().await.map_err(|_| {
+                        ShardLoadError::Index(RabitqError::Io(
+                            "vector index load semaphore was closed".to_string(),
+                        ))
+                    })?;
                 if let Some(observe) = observe {
                     observe(VectorShardLoadEvent::EagerLoaderStarted);
                 }
@@ -648,6 +708,12 @@ async fn load_lazy_shard(
     if let Some(shard) = lazy_shard_get(store, &prefix, commit_id, expected_key_kind) {
         return Ok(Some(shard));
     }
+    // Lazy loaders materialize only the centroid directory (small), so they
+    // get a wider concurrency bound than eager whole-shard loads.
+    let _load_permit = lazy_open_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| rootcause::report!("vector index load semaphore was closed"))?;
     if let Some(observe) = observer {
         observe(VectorShardLoadEvent::LazyLoaderStarted);
     }
@@ -1101,6 +1167,7 @@ pub async fn load_typed_shard(
         mutation_records,
         expected_key_kind,
         None,
+        None,
     )
     .await
 }
@@ -1134,6 +1201,74 @@ pub async fn load_typed_shard_with_diagnostics(
         mutation_records,
         expected_key_kind,
         Some(observer),
+        None,
+    )
+    .await
+}
+
+/// Like [`load_typed_shard`], with a query-wide eager/lazy decision.
+///
+/// `prefer_lazy` is the whole-table decision made by the caller from the total
+/// index size and the L1 budget (see `lakesoul_vector::estimate`). It only
+/// selects the loading strategy - lazy and eager probe the same clusters and
+/// return the same rows - and is ignored when the user forced
+/// `LAKESOUL_VECTOR_LAZY_INDEX=0/1`.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_typed_shard_with_strategy(
+    store: &Arc<dyn ObjectStore>,
+    index_prefix: &str,
+    commit_id: i64,
+    version: u64,
+    header: &[u8],
+    segments: &[SegmentEntry],
+    mutation_head: Option<&str>,
+    mutation_records: u32,
+    expected_key_kind: u64,
+    prefer_lazy: Option<bool>,
+) -> IoResult<Option<LoadedShard>> {
+    load_typed_shard_impl(
+        store,
+        index_prefix,
+        commit_id,
+        version,
+        header,
+        segments,
+        mutation_head,
+        mutation_records,
+        expected_key_kind,
+        None,
+        prefer_lazy,
+    )
+    .await
+}
+
+/// Like [`load_typed_shard_with_diagnostics`], with a query-wide strategy.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_typed_shard_with_diagnostics_and_strategy(
+    store: &Arc<dyn ObjectStore>,
+    index_prefix: &str,
+    commit_id: i64,
+    version: u64,
+    header: &[u8],
+    segments: &[SegmentEntry],
+    mutation_head: Option<&str>,
+    mutation_records: u32,
+    expected_key_kind: u64,
+    observer: &(dyn Fn(VectorShardLoadEvent) + Sync),
+    prefer_lazy: Option<bool>,
+) -> IoResult<Option<LoadedShard>> {
+    load_typed_shard_impl(
+        store,
+        index_prefix,
+        commit_id,
+        version,
+        header,
+        segments,
+        mutation_head,
+        mutation_records,
+        expected_key_kind,
+        Some(observer),
+        prefer_lazy,
     )
     .await
 }
@@ -1150,6 +1285,7 @@ async fn load_typed_shard_impl(
     mutation_records: u32,
     expected_key_kind: u64,
     observer: Option<ShardLoadObserver<'_>>,
+    prefer_lazy: Option<bool>,
 ) -> IoResult<Option<LoadedShard>> {
     let header = match IndexHeader::deserialize(header) {
         Ok(header) => header,
@@ -1162,14 +1298,19 @@ async fn load_typed_shard_impl(
             return Ok(None);
         }
     };
-    if lazy_index_enabled(
-        segments
-            .iter()
-            .map(|segment| segment.cluster_id)
-            .collect::<HashSet<_>>()
-            .len(),
-        segments,
-    ) && let Some(lazy) = load_lazy_shard(
+    let cluster_count = segments
+        .iter()
+        .map(|segment| segment.cluster_id)
+        .collect::<HashSet<_>>()
+        .len();
+    let use_lazy = match lakesoul_vector::cache_config::config().lazy_mode() {
+        lakesoul_vector::LazyMode::Always => true,
+        lakesoul_vector::LazyMode::Never => false,
+        lakesoul_vector::LazyMode::Auto => prefer_lazy
+            .unwrap_or_else(|| lazy_index_enabled(cluster_count, segments)),
+    };
+    if use_lazy
+        && let Some(lazy) = load_lazy_shard(
         store,
         index_prefix,
         commit_id,

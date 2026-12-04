@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
+use std::ops::Range;
 use std::sync::Arc;
 
 use crc32fast::Hasher;
@@ -79,6 +80,27 @@ pub struct IndexStore {
     prefix: String,
 }
 
+/// Process-wide bound on concurrent index-object requests.
+///
+/// Lazy shard opening issues up to `shards × 64` centroid range reads at once
+/// (16 shards => 1024 concurrent GETs against MinIO).  On a local single-node
+/// MinIO that burst produced sporadic `502 Bad Gateway` responses under exact
+/// re-rank load; bounding the whole process to a small window keeps latency
+/// per request low and removes the connection storm.  Overridable with
+/// `LAKESOUL_VECTOR_INDEX_IO_CONCURRENCY`.
+fn index_io_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
+        std::sync::LazyLock::new(|| {
+            let permits = std::env::var("LAKESOUL_VECTOR_INDEX_IO_CONCURRENCY")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(32);
+            tokio::sync::Semaphore::new(permits)
+        });
+    &SEMAPHORE
+}
+
 impl IndexStore {
     /// Create a new `IndexStore`.
     ///
@@ -97,6 +119,60 @@ impl IndexStore {
     /// The normalized prefix (with trailing slash unless empty).
     pub fn prefix(&self) -> &str {
         &self.prefix
+    }
+
+    /// Read one segment's bytes, transparently resolving a packed ref
+    /// (`<pack>#<offset>:<len>`) with a ranged GET.
+    pub async fn segment_bytes(&self, key: &str) -> Result<Vec<u8>, RabitqError> {
+        let _permit = index_io_semaphore()
+            .acquire()
+            .await
+            .map_err(|_| RabitqError::Io("index IO semaphore closed".into()))?;
+        if let Some((pack, offset, len)) = parse_pack_segment_ref(key) {
+            let path = self.full_path(pack);
+            let bytes = self
+                .store
+                .get_range(&path, offset..offset.saturating_add(len))
+                .await
+                .map_err(os_err)?;
+            return Ok(bytes.to_vec());
+        }
+        let result = self
+            .store
+            .get(&self.full_path(key))
+            .await
+            .map_err(os_err)?;
+        Ok(result.bytes().await.map_err(os_err)?.to_vec())
+    }
+
+    /// Read a byte range inside one segment (absolute offsets are translated
+    /// for packed refs).
+    pub async fn segment_range(
+        &self,
+        key: &str,
+        range: Range<u64>,
+    ) -> Result<Vec<u8>, RabitqError> {
+        let _permit = index_io_semaphore()
+            .acquire()
+            .await
+            .map_err(|_| RabitqError::Io("index IO semaphore closed".into()))?;
+        if let Some((pack, offset, _len)) = parse_pack_segment_ref(key) {
+            let path = self.full_path(pack);
+            let start = offset.saturating_add(range.start);
+            let end = offset.saturating_add(range.end);
+            return Ok(self
+                .store
+                .get_range(&path, start..end)
+                .await
+                .map_err(os_err)?
+                .to_vec());
+        }
+        Ok(self
+            .store
+            .get_range(&self.full_path(key), range)
+            .await
+            .map_err(os_err)?
+            .to_vec())
     }
 
     /// Return a `StorePath` by prepending the prefix to `relative`.
@@ -293,13 +369,8 @@ pub async fn read_segment_full(
     istore: &IndexStore,
     key: &str,
 ) -> Result<ClusterSegmentData, RabitqError> {
-    let result = istore
-        .store
-        .get(&istore.full_path(key))
-        .await
-        .map_err(os_err)?;
-    let bytes = result.bytes().await.map_err(os_err)?;
-    let mut r = Cursor::new(bytes.as_ref());
+    let bytes = istore.segment_bytes(key).await?;
+    let mut r = Cursor::new(bytes.as_slice());
 
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
@@ -419,12 +490,8 @@ pub async fn read_segment_centroid(
     padded_dim: usize,
 ) -> Result<(u32, Vec<f32>), RabitqError> {
     let centroid_end = (21 + padded_dim * 4) as u64;
-    let result = istore
-        .store
-        .get_range(&istore.full_path(key), 0..centroid_end)
-        .await
-        .map_err(os_err)?;
-    let b = result.as_ref();
+    let result = istore.segment_range(key, 0..centroid_end).await?;
+    let b: &[u8] = result.as_slice();
     if b.len() < centroid_end as usize {
         return Err(RabitqError::InvalidPersistence(
             "segment too short for centroid range",
@@ -441,12 +508,12 @@ pub async fn read_segment_centroid(
 
 // ---- segment write ----
 
-pub async fn write_segment(
-    istore: &IndexStore,
-    key: &str,
-    seg: &ClusterSegmentData,
-    version: u32,
-) -> Result<u64, RabitqError> {
+/// Serialize one cluster segment into its immutable byte representation.
+///
+/// Exposed so a pack writer can concatenate segments into a single object
+/// without a second serialization pass; [`write_segment`] is the same bytes
+/// uploaded as an individual object.
+pub fn serialize_segment(seg: &ClusterSegmentData, version: u32) -> Vec<u8> {
     let mut h = Hasher::new();
     let mut b = Vec::new();
 
@@ -510,6 +577,16 @@ pub async fn write_segment(
 
     wle!(b, h.finalize(), u32);
 
+    b
+}
+
+pub async fn write_segment(
+    istore: &IndexStore,
+    key: &str,
+    seg: &ClusterSegmentData,
+    version: u32,
+) -> Result<u64, RabitqError> {
+    let b = serialize_segment(seg, version);
     let file_size = b.len() as u64;
     const BUFFER_BYTES: usize = 8 * 1024 * 1024;
     let path = istore.full_path(key);
@@ -540,6 +617,34 @@ pub async fn write_segment(
             Err(os_err(error))
         }
     }
+}
+
+/// Marker separating the pack object name from its byte range in a
+/// `SegmentEntry::segment_filename`.
+const PACK_REF_MARKER: char = '#';
+
+/// Encode a segment stored inside a pack object: `<pack name>#<offset>:<len>`.
+///
+/// Keeping the range in the catalog filename means readers can do a ranged GET
+/// of exactly one cluster segment, while the catalog contract (`SegmentEntry`
+/// fields, `index_commit`/`index_shard` schema) stays unchanged.
+pub fn pack_segment_ref(pack_name: &str, offset: u64, len: u64) -> String {
+    format!("{pack_name}{PACK_REF_MARKER}{offset}:{len}")
+}
+
+/// Split a `SegmentEntry::segment_filename` into `(pack_name, offset, len)`.
+pub fn parse_pack_segment_ref(filename: &str) -> Option<(&str, u64, u64)> {
+    let (pack, range) = filename.rsplit_once(PACK_REF_MARKER)?;
+    if pack.is_empty() {
+        return None;
+    }
+    let (offset, len) = range.split_once(':')?;
+    Some((pack, offset.parse().ok()?, len.parse().ok()?))
+}
+
+/// Unique immutable pack object filename for one fresh shard build.
+pub fn pack_filename() -> String {
+    format!("pack_{}.seg", unique_suffix())
 }
 
 /// Unique, immutable segment filename.
@@ -834,5 +939,54 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn pack_ref_round_trips_and_rejects_plain_names() {
+        let name = pack_filename();
+        let reference = pack_segment_ref(&name, 1234, 567);
+        assert_eq!(
+            parse_pack_segment_ref(&reference),
+            Some((name.as_str(), 1234, 567))
+        );
+        assert!(parse_pack_segment_ref("plain.seg").is_none());
+        assert!(parse_pack_segment_ref("#1:2").is_none());
+        assert!(parse_pack_segment_ref("pack.lspk#x:2").is_none());
+    }
+
+    /// A pack is just concatenated segment bytes, and the catalog filename
+    /// embeds the byte range: readers must ranged-GET one segment without
+    /// listing or downloading the whole pack.
+    #[tokio::test]
+    async fn packed_segments_read_through_catalog_ranges() {
+        let store = Arc::new(InMemory::new());
+        let istore = IndexStore::new(store.clone(), "idx".into());
+        let first = segment(257);
+        let second = segment(311);
+        let first_bytes = serialize_segment(&first, 1);
+        let second_bytes = serialize_segment(&second, 2);
+        let mut pack = first_bytes.clone();
+        let second_offset = pack.len() as u64;
+        pack.extend_from_slice(&second_bytes);
+        let name = "pack_test.lspk";
+        store
+            .put(&istore.full_path(name), pack.into())
+            .await
+            .unwrap();
+        let first_ref = pack_segment_ref(name, 0, first_bytes.len() as u64);
+        let second_ref =
+            pack_segment_ref(name, second_offset, second_bytes.len() as u64);
+
+        let decoded = read_segment_full(&istore, &first_ref).await.unwrap();
+        assert_eq!(decoded.cluster_id, first.cluster_id);
+        assert_eq!(decoded.ids.len(), first.ids.len());
+        assert_eq!(decoded.batch_data, first.batch_data);
+
+        let decoded_second = read_segment_full(&istore, &second_ref).await.unwrap();
+        assert_eq!(decoded_second.batch_data, second.batch_data);
+        let (cluster_id, centroid) =
+            read_segment_centroid(&istore, &second_ref, 32).await.unwrap();
+        assert_eq!(cluster_id, second.cluster_id);
+        assert_eq!(centroid, second.centroid);
     }
 }

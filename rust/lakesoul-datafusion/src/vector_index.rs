@@ -80,12 +80,27 @@ pub const VECTOR_INDEX_EPOCH_KEY: &str = "vector_index_epoch";
 pub const VECTOR_INDEX_AVAILABLE_KEY: &str = "vector_index_available";
 
 /// Return whether the table declaration points at a usable index.
+///
+/// The explicit `vector_index_available` flag wins.  When it is absent (older
+/// tables, or a declaration written before the flag existed) a deferred
+/// declaration means no writer built the index yet, so it must be treated as
+/// unavailable instead of silently taking the pushdown fast path on a shard
+/// set with no commit.
 pub fn vector_index_available(properties: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(properties)
-        .ok()
-        .and_then(|value| value.get(VECTOR_INDEX_AVAILABLE_KEY).cloned())
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(properties) else {
+        return true;
+    };
+    if let Some(flag) = value
+        .get(VECTOR_INDEX_AVAILABLE_KEY)
         .and_then(|value| value.as_bool())
-        .unwrap_or(true)
+    {
+        return flag;
+    }
+    let deferred = ["vector_index_maintenance", "index_maintenance"]
+        .iter()
+        .filter_map(|key| value.get(*key).and_then(|value| value.as_str()))
+        .any(|mode| mode.eq_ignore_ascii_case("deferred"));
+    !deferred
 }
 
 /// Tables whose declaration exists but whose index is not usable yet.
@@ -348,7 +363,10 @@ pub type VectorIndexGcReport = IndexGcReport;
 
 /// Whether an object file in a shard directory belongs to the vector index.
 fn is_vector_segment_file(name: &str) -> bool {
-    name.starts_with("cluster_") && name.ends_with(".seg")
+    // A fresh build may pack every cluster segment of a shard into one object
+    // (`pack_<id>.seg`) whose catalog entries embed byte ranges; both forms are
+    // vector index objects and must be tracked by GC/drop.
+    (name.starts_with("cluster_") || name.starts_with("pack_")) && name.ends_with(".seg")
 }
 
 /// Options for `drop_vector_index`.
@@ -1665,7 +1683,15 @@ pub async fn mark_vector_index_available_for_table(
     else {
         bail!("table '{}' not found", table_info.table_id);
     };
-    if vector_index_available(&table_info.properties) == available {
+    // The in-process state is not enough: the planner reads the persisted
+    // table property in every process. Persist whenever the flag is missing
+    // (a table created through a path that did not write it) instead of
+    // short-circuiting on the default value.
+    let flag_present = serde_json::from_str::<serde_json::Value>(&table_info.properties)
+        .ok()
+        .and_then(|value| value.get(VECTOR_INDEX_AVAILABLE_KEY).cloned())
+        .is_some();
+    if flag_present && vector_index_available(&table_info.properties) == available {
         set_vector_index_available(&table_info.table_id, available);
         return Ok(());
     }
@@ -1781,6 +1807,34 @@ mod tests {
 
     use super::*;
     use crate::index::config::IndexManagementConfig;
+
+    #[test]
+    fn availability_flag_controls_pushdown_default() {
+        // Inline-declared tables predate the flag: an index exists, so keep
+        // the historical "available" default.
+        assert!(vector_index_available("{}"));
+        assert!(vector_index_available(r#"{"vector_index_columns":"[]"}"#));
+        assert!(vector_index_available(r#"{"vector_index_available":true}"#));
+        assert!(!vector_index_available(
+            r#"{"vector_index_available":false}"#
+        ));
+        // A deferred declaration without a persisted flag was never built by a
+        // writer; planning a vector-index fast path on it would read shards that
+        // do not exist.
+        assert!(!vector_index_available(
+            r#"{"vector_index_maintenance":"deferred"}"#
+        ));
+        assert!(!vector_index_available(
+            r#"{"index_maintenance":"deferred"}"#
+        ));
+        // The explicit flag wins over the maintenance mode.
+        assert!(vector_index_available(
+            r#"{"vector_index_available":true,"vector_index_maintenance":"deferred"}"#
+        ));
+        assert!(!vector_index_available(
+            r#"{"vector_index_available":false,"vector_index_maintenance":"inline"}"#
+        ));
+    }
 
     #[tokio::test]
     async fn auto_vector_build_defers_a_dropped_legacy_base_before_source_io() {

@@ -23,6 +23,7 @@ use lakesoul_datafusion::vector_index::{
     DropGcReport, DropVectorIndexOptions, DropVectorIndexReport, VectorIndexTableConfig,
     declare_vector_index as declare_vector_index_impl, drop_vector_index_with_store,
     gc_dropped_vector_index_objects as gc_dropped_objects_impl,
+    mark_vector_index_available as mark_vector_index_available_impl,
 };
 use lakesoul_io::index::commit::ResolvedIndex;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
@@ -991,11 +992,124 @@ fn fill_drop_report(
     Ok(())
 }
 
+/// Publish whether a declared vector index is usable for query planning.
+///
+/// The table property ``vector_index_available`` gates the planner's
+/// vector-search pushdown: while it is false, ``ORDER BY <distance> LIMIT k``
+/// is planned as a plain scan + sort.  Table creation with a deferred index and
+/// the explicit Python build paths (``build_partition_index`` /
+/// ``build_table_index`` / incremental post-write builds) publish the index
+/// commits directly, so they must publish this flag too; otherwise a freshly
+/// built index is never used.
+///
+/// Args:
+///     table_name: LakeSoul table name.
+///     available: value to publish (``True`` after a successful build).
+///     namespace: LakeSoul namespace (defaults to ``"default"``).
+#[cfg(feature = "ci-unify")]
+#[pyfunction]
+#[pyo3(signature = (table_name, available = true, namespace = None))]
+fn mark_vector_index_available(
+    table_name: String,
+    available: bool,
+    namespace: Option<String>,
+) -> PyResult<()> {
+    let namespace = namespace.unwrap_or_else(|| "default".to_string());
+    let runtime = Runtime::new().map_err(|error| {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+            "failed to create tokio runtime: {error}"
+        ))
+    })?;
+    runtime.block_on(async move {
+        let client = MetaDataClient::from_env().await.map_err(|error| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "vector index availability update requires metadata access: {error}"
+            ))
+        })?;
+        mark_vector_index_available_impl(&client, &table_name, &namespace, available)
+            .await
+            .map_err(|error| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "failed to mark vector index availability for '{namespace}.{table_name}': {error}"
+                ))
+            })
+    })
+}
+
+/// Estimate the serialized byte size of a vector index before building it.
+///
+/// Args:
+///     shard_vector_counts: number of vectors in each (partition, hash bucket) shard.
+///     dim: vector dimension.
+///     total_bits: RaBitQ code width (1, 3 or 7).
+///     nlist: IVF cluster count.
+///     key_bytes: arrow-row encoded primary-key width; see
+///         ``estimate_vector_key_bytes()``.
+///     delta_ratio: extra fraction reserved for uncompacted delta segments
+///         (default 0.1).
+///
+/// Returns:
+///     dict with ``total_bytes``, ``per_shard`` (list[int]),
+///     ``per_vector_bytes`` and the ``delta_ratio`` used.
+#[pyfunction]
+#[pyo3(signature = (shard_vector_counts, dim, total_bits, nlist, key_bytes, delta_ratio = 0.1))]
+fn estimate_vector_index_bytes(
+    py: Python<'_>,
+    shard_vector_counts: Vec<u64>,
+    dim: usize,
+    total_bits: u8,
+    nlist: usize,
+    key_bytes: usize,
+    delta_ratio: f64,
+) -> PyResult<Py<PyAny>> {
+    use pyo3::types::{PyDict, PyList};
+
+    let per_shard: Vec<u64> = shard_vector_counts
+        .iter()
+        .map(|vectors| {
+            lakesoul_vector::estimate::shard_index_bytes(
+                *vectors,
+                dim,
+                total_bits,
+                nlist,
+                key_bytes,
+            )
+        })
+        .collect();
+    let total = lakesoul_vector::estimate::index_bytes(&per_shard, delta_ratio);
+    let dict = PyDict::new(py);
+    dict.set_item("total_bytes", total)?;
+    dict.set_item("per_shard", PyList::new(py, &per_shard)?)?;
+    dict.set_item(
+        "per_vector_bytes",
+        lakesoul_vector::estimate::per_vector_bytes(dim, total_bits, key_bytes),
+    )?;
+    dict.set_item("delta_ratio", delta_ratio)?;
+    Ok(dict.into())
+}
+
+/// Arrow-row encoded width of the primary key, used by the size estimator.
+///
+/// Returns ``None`` when the key has variable-width columns (strings/binary),
+/// in which case a size heuristic should be used instead.
+#[pyfunction]
+fn estimate_vector_key_bytes(
+    schema: PyArrowType<Schema>,
+    pk_columns: Vec<String>,
+) -> PyResult<Option<usize>> {
+    let layout = KeyLayout::from_schema(&schema.0, &pk_columns).map_err(|error| {
+        PyErr::new::<pyo3::exceptions::PyValueError, _>(error.to_string())
+    })?;
+    Ok(layout.fixed_row_width())
+}
+
 pub fn init(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     let submodule = PyModule::new(m.py(), "vector")?;
     submodule.add_function(wrap_pyfunction!(build_shard_vector_index, &submodule)?)?;
     submodule.add_function(wrap_pyfunction!(rebuild_shard_vector_index, &submodule)?)?;
     submodule.add_function(wrap_pyfunction!(parse_vector_index_configs, &submodule)?)?;
+    submodule.add_function(wrap_pyfunction!(estimate_vector_index_bytes, &submodule)?)?;
+    submodule.add_function(wrap_pyfunction!(estimate_vector_key_bytes, &submodule)?)?;
     submodule.add_function(wrap_pyfunction!(
         delete_vector_index_keys_base64,
         &submodule
@@ -1012,6 +1126,8 @@ pub fn init(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     )?)?;
     #[cfg(feature = "ci-unify")]
     submodule.add_function(wrap_pyfunction!(gc_shard_vector_index, &submodule)?)?;
+    #[cfg(feature = "ci-unify")]
+    submodule.add_function(wrap_pyfunction!(mark_vector_index_available, &submodule)?)?;
     m.add_submodule(&submodule)?;
     let full_name = format!("{}.vector", m.name()?);
     crate::install_module(&full_name, &submodule)?;

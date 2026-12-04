@@ -78,7 +78,7 @@ pub async fn delete_retired_vector_batch(
                     .split('/')
                     .any(|part| part.is_empty() || part == "." || part == "..")
                 || !relative.filename().is_some_and(|base| {
-                    base.starts_with("cluster_") && base.ends_with(".seg")
+                    (base.starts_with("cluster_") || base.starts_with("pack_")) && base.ends_with(".seg")
                 })
             {
                 return Err(rootcause::report!("invalid retired vector object name"));
@@ -439,7 +439,7 @@ pub async fn gc_proven_vector_page(
                             .split('/')
                             .all(|part| !part.is_empty() && part != "." && part != "..")
                         && name.rsplit('/').next().is_some_and(|base| {
-                            base.starts_with("cluster_") && base.ends_with(".seg")
+                            (base.starts_with("cluster_") || base.starts_with("pack_")) && base.ends_with(".seg")
                         });
                     valid
                         && !retained.contains(name.as_str())

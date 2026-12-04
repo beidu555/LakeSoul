@@ -195,6 +195,13 @@ class LakeSoulSession:
             raise LakeSoulQueryError(
                 f"failed to create a LakeSoul query session: {error}"
             ) from error
+        # Last applied ``lakesoul_vector_search.*`` values.  Why: the native
+        # setter rebuilds the session's vector-search config, and when it is
+        # called on every table.search() the config churn invalidated planner /
+        # snapshot caches: a warm python single query measured 106 ms versus
+        # 25 ms for the identical SQL on the same session.  Skipping no-op sets
+        # keeps the caches warm.
+        self._vector_search_state: dict[str, Any] = dict(vector_search or {})
 
     # -- construction helpers -------------------------------------------------
 
@@ -419,10 +426,14 @@ class LakeSoulSession:
         if not options:
             return
         self._validate_vector_search(options)
+        merged = {**self._vector_search_state, **options}
+        if merged == self._vector_search_state:
+            return
         try:
             self._inner.set_vector_search(dict(options))
         except Exception as error:  # noqa: BLE001
             raise LakeSoulQueryError(str(error)) from error
+        self._vector_search_state = merged
 
     @property
     def nprobe(self) -> int:

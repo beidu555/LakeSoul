@@ -70,9 +70,14 @@ fn entry_weight(size: u64) -> u32 {
 }
 
 /// A cached local index file.
+///
+/// Only the path and size are retained: keeping an open `File` per cache entry
+/// leaks one descriptor per cached index segment, and a 1 GiB L2 budget can
+/// hold >1000 entries (the default `ulimit -n` is 1024). Reads open the file
+/// for the duration of the returned payload instead, so descriptors scale with
+/// in-flight requests rather than with cache capacity.
 #[derive(Clone, Debug)]
 struct Entry {
-    file: Arc<std::fs::File>,
     size: u64,
     path: PathBuf,
 }
@@ -171,10 +176,10 @@ impl IndexSsdCache {
     }
 
     async fn open_entry(path: &FsPath, size: u64) -> Option<Entry> {
-        let file = tokio::fs::File::open(path).await.ok()?;
-        let file = file.into_std().await;
+        // Existence is checked by the caller (metadata/adoption); do not pin an
+        // open descriptor here.
+        let _ = tokio::fs::metadata(path).await.ok()?;
         Some(Entry {
-            file: Arc::new(file),
             size,
             path: path.to_path_buf(),
         })
@@ -480,7 +485,9 @@ impl ObjectStore for IndexCachedStore {
             })?,
             None => 0..size,
         };
-        let file = entry.file.try_clone().map_err(|error| Error::Generic {
+        // Fresh descriptor per payload: closing it when the payload is dropped
+        // bounds descriptors by concurrent readers, not by cache entries.
+        let file = std::fs::File::open(&entry.path).map_err(|error| Error::Generic {
             store: "IndexSsdCache",
             source: Box::new(error),
         })?;
@@ -592,6 +599,52 @@ mod tests {
         let range = store.get_range(&location, 2..5).await.unwrap();
         assert_eq!(range.as_ref(), b"234");
         assert_eq!(cache.stats().0, 2);
+    }
+
+    /// Regression for the FD leak: a cached entry must not pin an open file.
+    ///
+    /// Before the fix every cache entry owned an `Arc<File>`; a 1 GiB budget
+    /// could therefore hold >1000 descriptors and long benchmark sweeps died
+    /// with EMFILE. Here 256 cached entries may add only a handful of
+    /// descriptors (the payload files are opened per read and closed on drop).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cached_entries_do_not_hold_open_file_descriptors() {
+        fn open_fds() -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        }
+
+        let dir = tempdir().unwrap();
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cache = Arc::new(IndexSsdCache::new(dir.path().to_path_buf(), 64 * 1024 * 1024));
+        let store = IndexCachedStore::new(Arc::clone(&inner), cache.clone());
+        // Warm the runtime/filesystem so the baseline is stable.
+        let warm = Path::from("index/warm.bin");
+        put(&inner, &warm, &vec![b'w'; 4 * 1024]).await;
+        let _ = store.get(&warm).await.unwrap().bytes().await.unwrap();
+        let base = open_fds();
+        for i in 0..256usize {
+            let name = format!("index/e{i:04}.bin");
+            let location = Path::from(name.as_str());
+            put(&inner, &location, &vec![b'x'; 64 * 1024]).await;
+            let bytes = store
+                .get(&location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(bytes.len(), 64 * 1024);
+        }
+        cache.cache.run_pending_tasks().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let after = open_fds();
+        assert!(
+            after <= base + 32,
+            "cached entries pinned file descriptors: baseline={base} after={after}"
+        );
     }
 
     #[tokio::test]

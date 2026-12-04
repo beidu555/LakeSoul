@@ -42,6 +42,8 @@ from .index import (
 
 # Re-exported for compatibility with earlier imports.
 __all__ = [
+    "estimate_vector_index_size",
+    "estimate_vector_key_bytes",
     "ShardInfo",
     "build_partition_vector_index",
     "build_table_vector_index",
@@ -628,3 +630,47 @@ def rerank_by_distance(
         raise ValueError(f"Unknown metric: {metric}")
 
     return table.take(pa.array(top_indices.tolist(), type=pa.int64()))
+
+def estimate_vector_index_size(
+    shard_vector_counts: Sequence[int],
+    *,
+    dim: int,
+    total_bits: int,
+    nlist: int,
+    key_bytes: int,
+    delta_ratio: float = 0.1,
+) -> dict[str, Any]:
+    """Estimate serialized index bytes before building, without reading data.
+
+    The formula is calibrated against real builds (dim=768, int64 key,
+    nlist=256: error < 2%).  Use :func:`estimate_vector_key_bytes` to obtain
+    ``key_bytes`` from the table schema; when it returns ``None`` (variable
+    width keys) pass a measured average width instead.
+
+    Returns:
+        ``{"total_bytes": int, "per_shard": list[int], "per_vector_bytes": int,
+        "delta_ratio": float}``.
+    """
+    from ._lib.vector import estimate_vector_index_bytes
+
+    return estimate_vector_index_bytes(
+        list(shard_vector_counts),
+        int(dim),
+        int(total_bits),
+        int(nlist),
+        int(key_bytes),
+        float(delta_ratio),
+    )
+
+
+def estimate_vector_key_bytes(
+    schema: Any, pk_columns: Sequence[str]
+) -> int | None:
+    """Arrow-row encoded primary-key width, for :func:`estimate_vector_index_size`.
+
+    Returns ``None`` for variable-width key columns (strings/binary), where the
+    estimator callers should supply an average width instead.
+    """
+    from ._lib.vector import estimate_vector_key_bytes as _estimate
+
+    return _estimate(schema, list(pk_columns))
