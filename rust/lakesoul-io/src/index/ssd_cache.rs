@@ -88,6 +88,17 @@ pub struct IndexSsdCache {
     cache: Cache<String, Entry>,
     root: Arc<PathBuf>,
     max_capacity_bytes: u64,
+    /// Objects larger than this bypass the SSD cache entirely.
+    ///
+    /// The cache stores whole objects. With the pack index format a shard is a
+    /// single ~400 MiB object, while a query touches every hash-bucket shard;
+    /// caching those whole objects would require (shards × pack size) bytes.
+    /// When the budget cannot hold that working set the object-granularity
+    /// cache evicts/re-downloads 400 MiB objects for small range reads and
+    /// makes queries much slower than the direct ranged GET path. Keep the
+    /// cache for small immutable segment files and bypass large packs.
+    max_object_bytes: u64,
+    object_sizes: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
     kind: String,
     adopted: OnceCell<()>,
     hits: AtomicU64,
@@ -109,6 +120,16 @@ impl IndexSsdCache {
     ) -> Self {
         let kind = kind.into();
         let root = Arc::new(root);
+        // A single object must not dominate the budget: for normal caches keep
+        // at least ~4 objects' worth of capacity; absolute floor 1 MiB keeps
+        // small unit-test caches working, and the cap at `capacity` avoids a
+        // threshold larger than the cache itself. Pack-format shards are
+        // hundreds of MiB, so at the documented 1 GiB index-SSD budget they
+        // bypass the whole-object cache while segment files stay cached.
+        let max_object_bytes = (capacity_bytes / 4)
+            .max(1024 * 1024)
+            .min(capacity_bytes.max(1));
+        let object_sizes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         if let Err(error) = std::fs::create_dir_all(root.as_ref()) {
             warn!(dir = %root.display(), %error, "failed to create index SSD cache dir");
         }
@@ -121,11 +142,11 @@ impl IndexSsdCache {
             })
             .max_capacity(capacity_bytes.div_ceil(1024))
             .eviction_listener(|_key: Arc<String>, entry: Entry, cause| {
-                if matches!(
-                    cause,
-                    moka::notification::RemovalCause::Size
-                        | moka::notification::RemovalCause::Replaced
-                ) {
+                // Only size eviction unlinks. A `Replaced` removal shares the
+                // same path with the replacement entry (the cache key is the
+                // object path), so unlinking it would immediately invalidate
+                // the fresh entry.
+                if matches!(cause, moka::notification::RemovalCause::Size) {
                     let path = entry.path.clone();
                     debug!(path = %path.display(), "evicting index SSD cache entry");
                     let _ = std::fs::remove_file(path);
@@ -146,6 +167,8 @@ impl IndexSsdCache {
             cache,
             root,
             max_capacity_bytes: capacity_bytes,
+            max_object_bytes,
+            object_sizes,
             kind,
             adopted: OnceCell::new(),
             hits: AtomicU64::new(0),
@@ -281,39 +304,92 @@ impl IndexSsdCache {
         self.cache.run_pending_tasks().await;
     }
 
+    /// Open the local file for a cache entry.
+    ///
+    /// The file is opened **before** the entry escapes `get_or_fetch`: an
+    /// eviction may unlink the cached file at any time (the moka eviction
+    /// listener runs on its own maintenance threads), and reopening by path in
+    /// `get_opts` used to race that unlink (`No such file or directory`).
+    /// Once opened, a POSIX unlink does not affect the descriptor.
+    fn open_entry_file(entry: &Entry) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(&entry.path)
+    }
+
     /// Return the local file for `location`, downloading it on a miss.
+    ///
+    /// A cached entry may have been unlinked by concurrent size eviction (or by
+    /// another process sharing the cache directory) between the lookup and the
+    /// open.  Treat that as a miss, drop the stale map entry and refetch.
     async fn get_or_fetch(
         &self,
         inner: &Arc<dyn ObjectStore>,
         location: &Path,
         cache_location: &Path,
-    ) -> OsResult<Entry> {
+    ) -> OsResult<(Entry, std::fs::File)> {
         self.ensure_adopted().await;
         let key = self.file_key(cache_location);
-        if let Some(entry) = self.cache.get(&key).await {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(entry);
-        }
-        let path = self.root.join(&key);
-        // The file may exist on disk although it was not adopted into this
-        // process' cache yet (e.g. another process created it after startup).
-        if let Ok(metadata) = std::fs::metadata(&path)
-            && metadata.is_file()
-            && let Some(entry) = Self::open_entry(&path, metadata.len()).await
-        {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            self.cache.insert(key, entry.clone()).await;
-            return Ok(entry);
+        for attempt in 0..2 {
+            let candidate = if let Some(entry) = self.cache.get(&key).await {
+                Some(entry)
+            } else {
+                let path = self.root.join(&key);
+                // The file may exist on disk although it was not adopted into
+                // this process' cache yet (e.g. another process created it
+                // after startup).
+                match std::fs::metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => {
+                        let entry = Self::open_entry(&path, metadata.len()).await;
+                        if let Some(entry) = entry {
+                            self.cache.insert(key.clone(), entry.clone()).await;
+                            Some(entry)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(entry) = candidate {
+                match Self::open_entry_file(&entry) {
+                    Ok(file) => {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok((entry, file));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // The file was evicted/unlinked after the lookup. Drop
+                        // the stale entry and either retry the persistent file
+                        // path or fall through to a fresh download.
+                        self.cache.invalidate(&key).await;
+                        if attempt == 1 {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        return Err(Error::Generic {
+                            store: "IndexSsdCache",
+                            source: Box::new(error),
+                        });
+                    }
+                }
+            } else if attempt == 0 {
+                // Not cached: fetch it below, then loop once to open it.
+                break;
+            }
         }
 
         self.misses.fetch_add(1, Ordering::Relaxed);
+        // Keep clones for the bounded retry below: the originals move into the
+        // fetch future.
+        let inner_for_retry = Arc::clone(inner);
+        let location_for_retry = location.clone();
         let inner = Arc::clone(inner);
         let location = location.clone();
         let root = Arc::clone(&self.root);
-        let expected_path = path.clone();
+        let expected_path = self.root.join(&key);
+        let key_for_fetch = key.clone();
         let result = self
             .cache
-            .try_get_with(key, async move {
+            .try_get_with(key_for_fetch, async move {
                 // A concurrent process may have completed the file after the
                 // check above.
                 if let Ok(metadata) = std::fs::metadata(&expected_path)
@@ -329,16 +405,66 @@ impl IndexSsdCache {
                 Ok::<Entry, String>(entry)
             })
             .await;
-        match result {
+        let entry = match result {
             Ok(entry) => {
                 self.fetched_bytes.fetch_add(entry.size, Ordering::Relaxed);
-                Ok(entry)
+                entry
+            }
+            Err(error) => {
+                return Err(Error::Generic {
+                    store: "IndexSsdCache",
+                    source: Box::new(std::io::Error::other(error.to_string())),
+                });
+            }
+        };
+        // Same race: an insertion may immediately evict the new file if the
+        // concurrent working set already exceeds the budget. Retry the fetch
+        // once instead of failing the query.
+        match Self::open_entry_file(&entry) {
+            Ok(file) => Ok((entry, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.cache.invalidate(&key).await;
+                let retry = self
+                    .get_or_fetch_retry(
+                        &inner_for_retry,
+                        location_for_retry,
+                        &key,
+                    )
+                    .await?;
+                Ok(retry)
             }
             Err(error) => Err(Error::Generic {
                 store: "IndexSsdCache",
-                source: Box::new(std::io::Error::other(error.to_string())),
+                source: Box::new(error),
             }),
         }
+    }
+
+    /// One bounded retry for a freshly inserted entry whose file was evicted
+    /// before it could be opened.
+    async fn get_or_fetch_retry(
+        &self,
+        inner: &Arc<dyn ObjectStore>,
+        location: Path,
+        key: &str,
+    ) -> OsResult<(Entry, std::fs::File)> {
+        let entry = download_entry(
+            Arc::clone(inner),
+            &location,
+            &self.root,
+            &self.root.join(key),
+        )
+        .await
+        .map_err(|error| Error::Generic {
+            store: "IndexSsdCache",
+            source: Box::new(error),
+        })?;
+        self.cache.insert(key.to_string(), entry.clone()).await;
+        let file = Self::open_entry_file(&entry).map_err(|error| Error::Generic {
+            store: "IndexSsdCache",
+            source: Box::new(error),
+        })?;
+        Ok((entry, file))
     }
 
     fn display_name(&self) -> String {
@@ -404,6 +530,36 @@ pub struct IndexCachedStore {
     inner: Arc<dyn ObjectStore>,
     cache: Arc<IndexSsdCache>,
     namespace: Arc<crate::cache::store_namespace::StoreCacheNamespace>,
+}
+
+impl IndexSsdCache {
+    /// Resolve the object size once per object; used to bypass the SSD cache
+    /// for large pack objects.
+    async fn object_size(
+        &self,
+        inner: &Arc<dyn ObjectStore>,
+        location: &Path,
+    ) -> Option<u64> {
+        let key = location.to_string();
+        if let Ok(sizes) = self.object_sizes.lock()
+            && let Some(size) = sizes.get(&key)
+        {
+            return Some(*size);
+        }
+        // A deleted object may still be served from the persistent local
+        // cache; a failed HEAD must not prevent that. Return `None` and let the
+        // normal cache lookup decide.
+        let meta = inner.head(location).await.ok()?;
+        if let Ok(mut sizes) = self.object_sizes.lock() {
+            sizes.insert(key, meta.size);
+        }
+        Some(meta.size)
+    }
+
+    /// Largest whole object this cache is willing to store.
+    pub fn max_object_bytes(&self) -> u64 {
+        self.max_object_bytes
+    }
 }
 
 impl IndexCachedStore {
@@ -472,8 +628,18 @@ impl ObjectStore for IndexCachedStore {
         {
             return self.inner.get_opts(location, options).await;
         }
+        // Pack-format shards are single hundreds-of-MiB objects. Storing such
+        // an object to serve a small range is both slow and evicts everything
+        // else; serve large immutable objects straight from the underlying
+        // ranged-GET path instead. Segmentation/pack objects are named by
+        // content, so a large object has no cross-version staleness risk here.
+        if let Some(object_size) = self.cache.object_size(&self.inner, location).await
+            && object_size > self.cache.max_object_bytes()
+        {
+            return self.inner.get_opts(location, options).await;
+        }
         let cache_location = self.namespace.path(location);
-        let entry = self
+        let (entry, file) = self
             .cache
             .get_or_fetch(&self.inner, location, &cache_location)
             .await?;
@@ -485,12 +651,9 @@ impl ObjectStore for IndexCachedStore {
             })?,
             None => 0..size,
         };
-        // Fresh descriptor per payload: closing it when the payload is dropped
-        // bounds descriptors by concurrent readers, not by cache entries.
-        let file = std::fs::File::open(&entry.path).map_err(|error| Error::Generic {
-            store: "IndexSsdCache",
-            source: Box::new(error),
-        })?;
+        // `get_or_fetch` opened the descriptor before the entry could be
+        // evicted; closing it when the payload is dropped bounds descriptors by
+        // concurrent readers, not by cache entries.
         Ok(GetResult {
             payload: GetResultPayload::File(file, entry.path.clone()),
             // Index loaders only consume the bytes and size; the cached file
@@ -579,6 +742,97 @@ mod tests {
             .put(path, Bytes::copy_from_slice(bytes).into())
             .await
             .unwrap();
+    }
+
+    /// Pack-format shards are hundreds of MiB; storing a whole pack to serve a
+    /// small range both churns the cache and makes queries slower than the
+    /// direct ranged-GET path. Objects larger than capacity/8 must bypass the
+    /// cache instead of being downloaded whole.
+    #[tokio::test]
+    async fn large_objects_bypass_ssd_cache() {
+        let dir = tempdir().unwrap();
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let location = Path::from("t/_vector_index/vec/0/0/pack-large.seg");
+        let payload = vec![7u8; 4 * 1024 * 1024];
+        put(&inner, &location, &payload).await;
+        // capacity 8 MiB -> max cached object = max(2 MiB, 1 MiB) = 2 MiB;
+        // the 4 MiB object bypasses.
+        let cache = Arc::new(IndexSsdCache::new(dir.path().to_path_buf(), 8 * 1024 * 1024));
+        assert_eq!(cache.max_object_bytes(), 2 * 1024 * 1024);
+        let store = IndexCachedStore::new(Arc::clone(&inner), cache.clone());
+
+        let got = store.get(&location).await.unwrap().bytes().await.unwrap();
+        assert_eq!(got.len(), payload.len());
+        let cached_files = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().and_then(|v| v.to_str()) == Some("bin"))
+            .count();
+        assert_eq!(cached_files, 0, "large object must not be written to the SSD cache");
+        assert_eq!(cache.stats().1, 0, "bypassed object must not count as a cache miss");
+    }
+
+    /// A replacement insertion for the same key points at the same local file;
+    /// its eviction listener must not unlink that file out from under the new
+    /// entry.
+    #[tokio::test]
+    async fn replacement_does_not_unlink_the_live_file() {
+        let dir = tempdir().unwrap();
+        let cache = IndexSsdCache::new(dir.path().to_path_buf(), 1024 * 1024);
+        let path = dir.path().join("aa.bin");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let entry = Entry { size: 10, path: path.clone() };
+        cache.cache.insert("key".to_string(), entry.clone()).await;
+        cache.cache.insert("key".to_string(), entry).await;
+        cache.cache.run_pending_tasks().await;
+        assert!(path.exists(), "Replaced eviction must not unlink the live file");
+    }
+
+    /// A cache smaller than the working set must keep serving: every miss is
+    /// refetched, every eviction unlinks the old file, and the *next* lookup
+    /// of that key must not surface a stale `No such file or directory` error.
+    #[tokio::test]
+    async fn capacity_smaller_than_working_set_keeps_serving() {
+        let dir = tempdir().unwrap();
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let paths: Vec<Path> = (0..32)
+            .map(|index| Path::from(format!("t/_vector_index/vec/0/0/seg-{index}.seg")))
+            .collect();
+        for path in &paths {
+            put(&inner, path, b"0123456789abcdef").await;
+        }
+        let cache = Arc::new(IndexSsdCache::new(dir.path().to_path_buf(), 8 * 1024));
+        let store = IndexCachedStore::new(Arc::clone(&inner), cache);
+        for _round in 0..3 {
+            for path in &paths {
+                let got = store.get(path).await.unwrap().bytes().await.unwrap();
+                assert_eq!(got.as_ref(), b"0123456789abcdef");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refetches_when_cached_file_is_unlinked() {
+        let dir = tempdir().unwrap();
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let location = Path::from("t/_vector_index/vec/0/1/seg-2.seg");
+        put(&inner, &location, b"abcdefghij").await;
+        let cache = Arc::new(IndexSsdCache::new(dir.path().to_path_buf(), 1024 * 1024));
+        let store = IndexCachedStore::new(Arc::clone(&inner), cache.clone());
+
+        assert_eq!(store.get(&location).await.unwrap().bytes().await.unwrap().as_ref(), b"abcdefghij");
+        // Simulate a concurrent size eviction / another process deleting the
+        // adopted file after the cache map still references it.
+        let cached_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|value| value.to_str()) == Some("bin"))
+            .expect("a cache file must have been written");
+        std::fs::remove_file(&cached_file).unwrap();
+
+        let got = store.get(&location).await.unwrap().bytes().await.unwrap();
+        assert_eq!(got.as_ref(), b"abcdefghij");
     }
 
     #[tokio::test]
