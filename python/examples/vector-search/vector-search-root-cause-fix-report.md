@@ -100,6 +100,12 @@ ANN（selector + prefetch，nprobe=64，recall@10=0.965）：
 3. Cohere 10M×768 需要约 30 GB 内存做 NumPy 全量基线，本机无法完成；未伪造对比数据。
 4. selector 只对新构建索引生效；旧索引需要 rebuild 才生成 selector。
 
+## 6.1 复核但未单独修复的项
+
+- **mutation chain**：`load_state_impl` 沿 delta/checkpoint 链逐记录读取一个对象；链长度受 4096 限制。短链影响小，长链 upsert 场景可能继续放大；本轮没有长链 benchmark，未改动语义。
+- **metadata/planning**：同一查询热查询 13–16 ms 已包含 DataFusion planning/exec 固定开销的上界；未发现新的小请求风暴，但没有独立计时器把 planning 再拆开。
+- **LAZY_SHARDS / store cache 容量**：诊断时观察到随机查询工作集超过 512 MiB L1 时 cluster cache 会持续回源；这是容量/工作集问题，不是本次请求数修复能消除的，报告保留为限制。
+
 ## 7. 产物
 
 - 代码：`rust/lakesoul-vector/src/rabitq/segment.rs`、`ivf/{mod,lazy,batch,builder}.rs`、`compaction.rs`、`rust/lakesoul-io/src/vector/{builder,search}.rs`
