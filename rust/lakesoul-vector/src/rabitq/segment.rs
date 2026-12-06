@@ -7,10 +7,12 @@
 //! current index — lives in the metadata catalog (`lakesoul-metadata`);
 //! this module only reads and writes the files themselves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read, Write};
 use std::ops::Range;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crc32fast::Hasher;
 use object_store::buffered::BufWriter;
@@ -80,6 +82,292 @@ pub struct IndexStore {
     prefix: String,
 }
 
+/// Query-driven byte cache for immutable index segments.
+///
+/// This is the turbopuffer-style cache layer: it sits directly on the segment
+/// read path, so a cold read is one ranged GET of exactly the segment bytes.
+/// The first access only records the segment (2Q); the second access schedules
+/// an asynchronous disk fill.  A query never waits for a fill, and a cache hit
+/// reads the exact segment file from local SSD instead of object storage.
+///
+/// Capacity continues to come from `LAKESOUL_INDEX_SSD_BYTES`; `0` disables the
+/// cache, so no new user-facing knob is introduced.  The cache is byte
+/// weighted, evicts LRU, never caches a segment larger than a quarter of the
+/// budget, and grows only with segments that are actually read.
+#[derive(Clone)]
+struct CachedSegment {
+    path: PathBuf,
+    size: u64,
+}
+
+struct SegmentByteCache {
+    entries: HashMap<String, CachedSegment>,
+    order: VecDeque<String>,
+    /// Segments observed once.  The first access reads directly and does not
+    /// fill; the second access admits it to the cache (2Q).
+    seen: HashSet<String>,
+    /// Keys currently being written/enqueued, to avoid duplicate fills.
+    inflight: HashSet<String>,
+    used: u64,
+    capacity: u64,
+    root: Option<PathBuf>,
+    hits: u64,
+    misses: u64,
+    fills: u64,
+    hit_bytes: u64,
+    fill_bytes: u64,
+}
+
+impl SegmentByteCache {
+    fn new(capacity: u64, root: PathBuf) -> Self {
+        let root = if capacity == 0 {
+            None
+        } else {
+            // Process-local directory: no cross-process locking/adoption is
+            // needed, and a restart starts with an empty L2 (object storage is
+            // the source of truth, so this is only a performance cache).
+            let dir = root.join(format!("segments-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            match std::fs::create_dir_all(&dir) {
+                Ok(()) => Some(dir),
+                Err(_) => None,
+            }
+        };
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            seen: HashSet::new(),
+            inflight: HashSet::new(),
+            used: 0,
+            capacity,
+            root,
+            hits: 0,
+            misses: 0,
+            fills: 0,
+            hit_bytes: 0,
+            fill_bytes: 0,
+        }
+    }
+
+    fn lookup(&mut self, key: &str) -> Option<CachedSegment> {
+        let entry = self.entries.get(key).cloned()?;
+        if let Some(position) = self.order.iter().position(|candidate| candidate == key) {
+            self.order.remove(position);
+            self.order.push_back(key.to_string());
+        }
+        Some(entry)
+    }
+
+    fn invalidate(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.used = self.used.saturating_sub(entry.size);
+            let _ = std::fs::remove_file(&entry.path);
+        }
+        if let Some(position) = self.order.iter().position(|candidate| candidate == key) {
+            self.order.remove(position);
+        }
+    }
+
+    /// Returns true when this key was seen before and may now be filled.
+    fn admit(&mut self, key: &str) -> bool {
+        if self.capacity == 0 || self.root.is_none() {
+            return false;
+        }
+        if self.seen.contains(key) {
+            true
+        } else {
+            // Bound the first-seen set so one-off scans cannot grow memory
+            // without limit; dropping the whole set only loses admission
+            // history, never cached data.
+            if self.seen.len() >= 1_000_000 {
+                self.seen.clear();
+            }
+            self.seen.insert(key.to_string());
+            false
+        }
+    }
+
+    fn insert(&mut self, key: String, path: PathBuf, size: u64) {
+        if self.capacity == 0 {
+            return;
+        }
+        if size == 0 || size > self.capacity / 4 {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let old = self.entries.insert(
+            key.clone(),
+            CachedSegment {
+                path,
+                size,
+            },
+        );
+        if let Some(old) = old {
+            self.used = self.used.saturating_sub(old.size);
+            let _ = std::fs::remove_file(&old.path);
+            if let Some(position) = self.order.iter().position(|candidate| candidate == &key) {
+                self.order.remove(position);
+            }
+        }
+        while self.used + size > self.capacity {
+            let Some(oldest) = self.order.pop_front() else { break; };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.used = self.used.saturating_sub(removed.size);
+                let _ = std::fs::remove_file(&removed.path);
+            }
+            self.seen.remove(&oldest);
+        }
+        self.used += size;
+        self.order.push_back(key);
+    }
+
+    fn file_for(&self, key: &str) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        // FNV-1a: stable, dependency-free, and only used for a filename.  The
+        // key itself is stored inside the file and validated on read.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        Some(root.join(format!("{hash:016x}.seg")))
+    }
+}
+
+fn cache_root() -> PathBuf {
+    PathBuf::from(crate::cache_config::config().index_ssd_path())
+}
+
+fn segment_byte_cache() -> &'static Arc<Mutex<SegmentByteCache>> {
+    static CACHE: OnceLock<Arc<Mutex<SegmentByteCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let capacity = crate::cache_config::config().index_ssd_bytes() as u64;
+        Arc::new(Mutex::new(SegmentByteCache::new(capacity, cache_root())))
+    })
+}
+
+/// Stats for diagnostics/tests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SegmentCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub fills: u64,
+    pub hit_bytes: u64,
+    pub fill_bytes: u64,
+    pub used_bytes: u64,
+    pub seen: u64,
+}
+
+pub fn segment_cache_stats() -> SegmentCacheStats {
+    match segment_byte_cache().lock() {
+        Ok(cache) => SegmentCacheStats {
+            hits: cache.hits,
+            misses: cache.misses,
+            fills: cache.fills,
+            hit_bytes: cache.hit_bytes,
+            fill_bytes: cache.fill_bytes,
+            used_bytes: cache.used,
+            seen: cache.seen.len() as u64,
+        },
+        Err(_) => SegmentCacheStats::default(),
+    }
+}
+
+fn segment_file_header(key: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + key.len());
+    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    out.extend_from_slice(key.as_bytes());
+    out
+}
+
+fn parse_segment_file(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let key_len = u32::from_le_bytes(bytes[..4].try_into().ok()?) as usize;
+    let header = 4usize.checked_add(key_len)?;
+    if bytes.len() < header {
+        return None;
+    }
+    let key = std::str::from_utf8(&bytes[4..header]).ok()?;
+    Some((key, &bytes[header..]))
+}
+
+/// Schedule an asynchronous disk fill; never awaited by the query path.
+fn schedule_segment_fill(key: String, data: Vec<u8>) {
+    let Ok(cache) = segment_byte_cache().lock().map(|mut cache| {
+        if !cache.inflight.insert(key.clone()) {
+            return None;
+        }
+        cache.file_for(&key)
+    }) else {
+        return;
+    };
+    let Some(path) = cache else { return; };
+    tokio::spawn(async move {
+        let temp = path.with_extension("tmp");
+        let mut file_body = segment_file_header(&key);
+        file_body.extend_from_slice(&data);
+        let result = tokio::fs::write(&temp, &file_body)
+            .await
+            .and_then(|_| std::fs::rename(&temp, &path).map_err(std::io::Error::other));
+        let size = file_body.len() as u64;
+        if let Ok(mut cache) = segment_byte_cache().lock() {
+            cache.inflight.remove(&key);
+            if result.is_ok() {
+                cache.fills += 1;
+                cache.fill_bytes += size;
+                cache.insert(key, path, size);
+            } else {
+                let _ = std::fs::remove_file(&temp);
+            }
+        }
+    });
+}
+
+/// Read a cached segment body and validate that the file still belongs to
+/// this key (defends against hash collisions or a stale/partial file).
+async fn read_cached_segment(key: &str, entry: &CachedSegment) -> Option<Vec<u8>> {
+    let bytes = match tokio::fs::read(&entry.path).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            if let Ok(mut cache) = segment_byte_cache().lock() {
+                cache.invalidate(key);
+            }
+            return None;
+        }
+    };
+    let (stored_key, body) = parse_segment_file(&bytes)?;
+    if stored_key != key {
+        if let Ok(mut cache) = segment_byte_cache().lock() {
+            cache.invalidate(key);
+        }
+        return None;
+    }
+    Some(body.to_vec())
+}
+
+fn segment_cache_lookup(key: &str) -> Option<CachedSegment> {
+    segment_byte_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.lookup(key))
+}
+
+fn segment_cache_hit(entry: &CachedSegment) {
+    if let Ok(mut cache) = segment_byte_cache().lock() {
+        cache.hits += 1;
+        cache.hit_bytes += entry.size;
+    }
+}
+
+fn segment_cache_miss() {
+    if let Ok(mut cache) = segment_byte_cache().lock() {
+        cache.misses += 1;
+    }
+}
+
+/// Process-wide bound on concurrent index-object requests.
 /// Process-wide bound on concurrent index-object requests.
 ///
 /// Lazy shard opening issues up to `shards × 64` centroid range reads at once
@@ -124,25 +412,51 @@ impl IndexStore {
     /// Read one segment's bytes, transparently resolving a packed ref
     /// (`<pack>#<offset>:<len>`) with a ranged GET.
     pub async fn segment_bytes(&self, key: &str) -> Result<Vec<u8>, RabitqError> {
+        // Cache identity is the exact immutable segment, including the pack
+        // object and byte range for packed layouts.
+        let cache_key = if let Some((pack, offset, len)) = parse_pack_segment_ref(key) {
+            format!("{}#{offset}:{len}", self.full_path(pack))
+        } else {
+            self.full_path(key).to_string()
+        };
+        if let Some(entry) = segment_cache_lookup(&cache_key) {
+            if let Some(bytes) = read_cached_segment(&cache_key, &entry).await {
+                segment_cache_hit(&entry);
+                return Ok(bytes);
+            }
+        }
+        segment_cache_miss();
         let _permit = index_io_semaphore()
             .acquire()
             .await
             .map_err(|_| RabitqError::Io("index IO semaphore closed".into()))?;
-        if let Some((pack, offset, len)) = parse_pack_segment_ref(key) {
+        let bytes = if let Some((pack, offset, len)) = parse_pack_segment_ref(key) {
             let path = self.full_path(pack);
-            let bytes = self
-                .store
+            self.store
                 .get_range(&path, offset..offset.saturating_add(len))
                 .await
-                .map_err(os_err)?;
-            return Ok(bytes.to_vec());
+                .map_err(os_err)?
+                .to_vec()
+        } else {
+            self.store
+                .get(&self.full_path(key))
+                .await
+                .map_err(os_err)?
+                .bytes()
+                .await
+                .map_err(os_err)?
+                .to_vec()
+        };
+        // 2Q admission: only the second access schedules a fill.  The fill is
+        // asynchronous and never on the query's critical path.
+        let should_cache = segment_byte_cache()
+            .lock()
+            .map(|mut cache| cache.admit(&cache_key))
+            .unwrap_or(false);
+        if should_cache {
+            schedule_segment_fill(cache_key, bytes.clone());
         }
-        let result = self
-            .store
-            .get(&self.full_path(key))
-            .await
-            .map_err(os_err)?;
-        Ok(result.bytes().await.map_err(os_err)?.to_vec())
+        Ok(bytes)
     }
 
     /// Read a byte range inside one segment (absolute offsets are translated
@@ -989,4 +1303,56 @@ mod tests {
         assert_eq!(cluster_id, second.cluster_id);
         assert_eq!(centroid, second.centroid);
     }
+    #[test]
+    fn segment_cache_2q_only_admits_on_second_access() {
+        let root = std::env::temp_dir().join(format!("lakesoul-segcache-2q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cache = SegmentByteCache::new(1024 * 1024, root.clone());
+        assert!(!cache.admit("idx/pack.seg#0:10"));
+        assert!(cache.entries.is_empty(), "first access must not fill the cache");
+        assert!(cache.admit("idx/pack.seg#0:10"));
+        assert!(cache.entries.is_empty(), "admission alone does not insert bytes");
+        let path = root.join("a.seg");
+        std::fs::write(&path, b"0123456789").unwrap();
+        cache.insert("idx/pack.seg#0:10".into(), path, 10);
+        assert_eq!(cache.used, 10);
+        assert!(cache.lookup("idx/pack.seg#0:10").is_some());
+    }
+
+    #[test]
+    fn segment_cache_evicts_lru_and_forgets_evicted_seen() {
+        let root = std::env::temp_dir().join(format!("lakesoul-segcache-lru-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // capacity 40, entries of 10 bytes, all below capacity/4.
+        let mut cache = SegmentByteCache::new(40, root.clone());
+        for index in 0..5 {
+            let key = format!("k{index}");
+            let _ = cache.admit(&key);
+            let _ = cache.admit(&key);
+            let path = root.join(format!("{index}.seg"));
+            std::fs::write(&path, [index as u8; 10]).unwrap();
+            cache.insert(key, path, 10);
+        }
+        assert!(cache.used <= 40, "LRU must respect the byte budget");
+        assert!(cache.entries.len() <= 4);
+        assert!(
+            !cache.seen.contains("k0"),
+            "eviction must drop the key from the 2Q seen set so re-admission needs a fresh second access"
+        );
+    }
+
+    #[test]
+    fn segment_cache_skips_oversized_segments() {
+        let root = std::env::temp_dir().join(format!("lakesoul-segcache-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cache = SegmentByteCache::new(100, root.clone());
+        let _ = cache.admit("big");
+        let _ = cache.admit("big");
+        let path = root.join("big.seg");
+        std::fs::write(&path, [0u8; 50]).unwrap();
+        cache.insert("big".into(), path, 50); // > capacity/4
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.used, 0);
+    }
+
 }
