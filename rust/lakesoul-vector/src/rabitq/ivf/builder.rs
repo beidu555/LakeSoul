@@ -10,7 +10,7 @@ use crate::rabitq::quantizer::{
     QuantizeScratch, RabitqConfig, quantize_with_centroid_parts_into,
 };
 use crate::rabitq::rotation::{DynamicRotator, RotatorType};
-use crate::rabitq::segment::{IndexHeader, IndexStore, SegmentEntry};
+use crate::rabitq::segment::{IndexHeader, IndexStore, SegmentEntry, read_selector};
 use crate::rabitq::{Metric, RabitqError};
 use object_store::ObjectStoreExt;
 use rand::prelude::*;
@@ -299,30 +299,54 @@ impl IvfRabitqBuilder {
                 "cluster ids are not contiguous from zero",
             ));
         }
-        // buffered preserves the map's sorted cluster order while bounding IO.
-        let clusters: Vec<ClusterData> = futures::stream::iter(cluster_map.values())
-            .map(|entries| async move {
-                let base = entries
-                    .iter()
-                    .find(|segment| segment.segment_version == 0)
-                    .ok_or(RabitqError::InvalidPersistence(
-                        "cluster has no base segment",
-                    ))?;
-                let (_, centroid) = crate::rabitq::segment::read_segment_centroid(
-                    istore,
-                    &base.segment_filename,
-                    header.padded_dim,
-                )
-                .await?;
-                Ok::<_, RabitqError>(ClusterData::new(
-                    centroid,
-                    header.padded_dim,
-                    header.ex_bits,
-                ))
-            })
-            .buffered(32)
-            .try_collect()
-            .await?;
+        // One selector GET replaces one centroid range GET per cluster for
+        // indexes built with the optional selector artifact. Old indexes fall
+        // back to the per-cluster reads.
+        let selector = match read_selector(istore).await {
+            Ok(Some(entries))
+                if entries.len() == cluster_map.len()
+                    && entries
+                        .iter()
+                        .enumerate()
+                        .all(|(position, (cid, _))| usize::try_from(*cid).ok() == Some(position)) =>
+            {
+                Some(entries)
+            }
+            _ => None,
+        };
+        let clusters: Vec<ClusterData> = if let Some(entries) = selector {
+            entries
+                .into_iter()
+                .map(|(_, centroid)| {
+                    ClusterData::new(centroid, header.padded_dim, header.ex_bits)
+                })
+                .collect()
+        } else {
+            // buffered preserves the map's sorted cluster order while bounding IO.
+            futures::stream::iter(cluster_map.values())
+                .map(|entries| async move {
+                    let base = entries
+                        .iter()
+                        .find(|segment| segment.segment_version == 0)
+                        .ok_or(RabitqError::InvalidPersistence(
+                            "cluster has no base segment",
+                        ))?;
+                    let (_, centroid) = crate::rabitq::segment::read_segment_centroid(
+                        istore,
+                        &base.segment_filename,
+                        header.padded_dim,
+                    )
+                    .await?;
+                    Ok::<_, RabitqError>(ClusterData::new(
+                        centroid,
+                        header.padded_dim,
+                        header.ex_bits,
+                    ))
+                })
+                .buffered(32)
+                .try_collect()
+                .await?
+        };
         let rotator = DynamicRotator::deserialize(
             header.dim,
             header.padded_dim,

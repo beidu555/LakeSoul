@@ -194,6 +194,18 @@ pub(super) trait BatchClusterSource: Sync {
         cancel: Option<&AtomicBool>,
         diagnostics: &mut BatchSearchDiagnostics,
     ) -> Result<ClusterView<'_>, RabitqError>;
+
+    /// Optional demand prefetch: load clusters that the upcoming probe rounds
+    /// will visit, before the block-major loop starts asking for them one at a
+    /// time. Implementations must preserve observable search order; this is
+    /// only a cache warm-up. The default is a no-op (eager source).
+    fn prefetch_clusters(
+        &self,
+        _positions: &[usize],
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<(), RabitqError> {
+        Ok(())
+    }
 }
 
 impl BatchClusterSource for IvfRabitqIndex {
@@ -474,6 +486,22 @@ fn search_tile<S: BatchClusterSource>(
         })
         .collect();
 
+    // Prefetch the clusters selected by the first round of probes. The scan
+    // loop below intentionally visits only the next cluster per query (to
+    // preserve pruning/tie order), which would otherwise serialize every
+    // payload fetch. Prefetch is cache-only and cannot change results.
+    {
+        let mut positions = std::collections::BTreeSet::new();
+        for slot in &slots {
+            if let Some(query) = &slot.prepared {
+                positions.extend(query.selected.iter().copied());
+            }
+        }
+        if !positions.is_empty() {
+            let positions: Vec<usize> = positions.into_iter().collect();
+            let _ = source.prefetch_clusters(&positions, cancel);
+        }
+    }
     loop {
         if is_cancelled(cancel) {
             for slot in &mut slots {

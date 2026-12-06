@@ -21,7 +21,7 @@ use crate::rabitq::mutation::MutationState;
 use crate::rabitq::quantizer::QuantizedParams;
 use crate::rabitq::rotation::DynamicRotator;
 use crate::rabitq::segment::{
-    ClusterSegmentData, IndexHeader, IndexStore, SegmentEntry, read_segment_full,
+    ClusterSegmentData, IndexHeader, IndexStore, SegmentEntry, read_segment_full, read_segments_bulk,
     segment_filename, write_segment,
 };
 use crate::rabitq::simd;
@@ -121,12 +121,26 @@ pub async fn compact_encoded_snapshot(
     let mut physical_before = 0usize;
     let mut live_keys = HashSet::<IndexKey>::new();
     let mut compacted_clusters = Vec::with_capacity(groups.len());
+    // Pack layouts: one object read per pack, local slices for every cluster.
+    let filenames: Vec<String> = source_segments
+        .iter()
+        .map(|entry| entry.segment_filename.clone())
+        .collect();
+    let mut bulk: std::collections::HashMap<String, ClusterSegmentData> =
+        read_segments_bulk(source, &filenames)
+            .await?
+            .into_iter()
+            .zip(filenames.iter().cloned())
+            .map(|(data, filename)| (filename, data))
+            .collect();
 
     for (cluster_id, entries) in groups {
         let mut segment_data = Vec::with_capacity(entries.len());
         let mut reference_centroid: Option<Vec<f32>> = None;
         for entry in entries {
-            let mut data = read_segment_full(source, &entry.segment_filename).await?;
+            let mut data = bulk.remove(&entry.segment_filename).ok_or(
+                RabitqError::InvalidPersistence("compaction source segment missing"),
+            )?;
             validate_segment_data(&data, entry, header, reference_centroid.as_deref())?;
             if reference_centroid.is_none() {
                 reference_centroid = Some(data.centroid.clone());
@@ -327,6 +341,17 @@ pub async fn compact_encoded_run(
     let mut ordered: Vec<_> = selected.iter().collect();
     ordered.sort_unstable_by_key(|entry| entry.segment_version);
     let segment_version = ordered.last().expect("validated run").segment_version;
+    let ordered_filenames: Vec<String> = ordered
+        .iter()
+        .map(|entry| entry.segment_filename.clone())
+        .collect();
+    let mut run_bulk: std::collections::HashMap<String, ClusterSegmentData> =
+        read_segments_bulk(source, &ordered_filenames)
+            .await?
+            .into_iter()
+            .zip(ordered_filenames.iter().cloned())
+            .map(|(data, filename)| (filename, data))
+            .collect();
 
     let mut compacted: Option<ClusterData> = None;
     let mut output_key_bytes = 0;
@@ -337,7 +362,9 @@ pub async fn compact_encoded_run(
     // this run's input segments.
     let mut reconstruction = None;
     for entry in ordered {
-        let mut data = read_segment_full(source, &entry.segment_filename).await?;
+        let mut data = run_bulk.remove(&entry.segment_filename).ok_or(
+            RabitqError::InvalidPersistence("compaction run segment missing"),
+        )?;
         validate_segment_data(
             &data,
             entry,

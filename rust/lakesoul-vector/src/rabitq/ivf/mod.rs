@@ -2735,7 +2735,22 @@ impl IvfRabitqIndex {
                 birth_version: 0,
             });
         }
+        self.write_selector(istore).await?;
         Ok((header, entries))
+    }
+
+    /// Write the optional one-object selector (all cluster centroids).
+    ///
+    /// Lazy shard opening uses this to avoid reading one tiny centroid range
+    /// per cluster from the pack on a cold query.
+    pub async fn write_selector(&self, istore: &IndexStore) -> Result<(), RabitqError> {
+        let entries: Vec<(u32, Vec<f32>)> = self
+            .clusters
+            .iter()
+            .enumerate()
+            .map(|(cluster_id, cluster)| (cluster_id as u32, cluster.centroid.clone()))
+            .collect();
+        crate::rabitq::segment::write_selector(istore, &entries, self.padded_dim).await
     }
 
     /// Load only the requested clusters from the index segments.
@@ -2807,33 +2822,38 @@ impl IvfRabitqIndex {
     ) -> Result<(Vec<ClusterData>, usize), RabitqError> {
         let num_segments: usize =
             cluster_map.values().map(|segments| segments.len()).sum();
-        use futures::{StreamExt, TryStreamExt};
-        let clusters: Vec<ClusterData> = futures::stream::iter(cluster_map.values())
-            .map(|segments| async move {
-                let mut datas = Vec::with_capacity(segments.len());
-                for entry in segments {
-                    let mut data = crate::rabitq::segment::read_segment_full(
-                        istore,
-                        &entry.segment_filename,
-                    )
-                    .await?;
-                    data.birth_version = entry.birth_version;
-                    datas.push(data);
-                }
-                let cd = if datas.is_empty() {
-                    ClusterData::new(
-                        vec![0.0f32; header.padded_dim],
-                        header.padded_dim,
-                        header.ex_bits,
-                    )
-                } else {
-                    ClusterData::merge_segments(datas)?
-                };
-                Ok::<ClusterData, RabitqError>(cd)
-            })
-            .buffered(16)
-            .try_collect()
-            .await?;
+        // Pack layouts: read every pack object once and decode the requested
+        // segment slices locally, instead of one ranged GET per cluster.
+        let ordered: Vec<&crate::rabitq::segment::SegmentEntry> =
+            cluster_map.values().flatten().collect();
+        let filenames: Vec<String> = ordered
+            .iter()
+            .map(|entry| entry.segment_filename.clone())
+            .collect();
+        let mut decoded = crate::rabitq::segment::read_segments_bulk(istore, &filenames)
+            .await?
+            .into_iter();
+        let mut clusters = Vec::with_capacity(cluster_map.len());
+        for segments in cluster_map.values() {
+            let mut datas = Vec::with_capacity(segments.len());
+            for entry in segments {
+                let mut data = decoded.next().ok_or(
+                    RabitqError::InvalidPersistence("bulk segment count mismatch"),
+                )?;
+                data.birth_version = entry.birth_version;
+                datas.push(data);
+            }
+            let cd = if datas.is_empty() {
+                ClusterData::new(
+                    vec![0.0f32; header.padded_dim],
+                    header.padded_dim,
+                    header.ex_bits,
+                )
+            } else {
+                ClusterData::merge_segments(datas)?
+            };
+            clusters.push(cd);
+        }
         Ok((clusters, num_segments))
     }
 

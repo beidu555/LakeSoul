@@ -684,7 +684,12 @@ pub async fn read_segment_full(
     key: &str,
 ) -> Result<ClusterSegmentData, RabitqError> {
     let bytes = istore.segment_bytes(key).await?;
-    let mut r = Cursor::new(bytes.as_slice());
+    decode_segment_bytes(&bytes)
+}
+
+/// Decode one serialized segment; used by single-object and pack-bulk reads.
+pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqError> {
+    let mut r = Cursor::new(bytes);
 
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
@@ -786,6 +791,68 @@ pub async fn read_segment_full(
     })
 }
 
+/// Read many segments while downloading each pack object only once.
+///
+/// Eager loading used to issue one ranged GET per cluster segment even when
+/// they all lived in one pack object. This helper groups the requested
+/// filenames by pack, downloads each pack once, and decodes the requested
+/// slices locally. Non-pack segment filenames fall back to individual reads.
+pub async fn read_segments_bulk(
+    istore: &IndexStore,
+    filenames: &[String],
+) -> Result<Vec<ClusterSegmentData>, RabitqError> {
+    use std::collections::HashMap;
+
+    let mut results: Vec<Option<ClusterSegmentData>> = (0..filenames.len())
+        .map(|_| None)
+        .collect();
+    let mut packs: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut singles: Vec<usize> = Vec::new();
+    for (index, filename) in filenames.iter().enumerate() {
+        if let Some((pack, _, _)) = parse_pack_segment_ref(filename) {
+            packs.entry(pack.to_string()).or_default().push(index);
+        } else {
+            singles.push(index);
+        }
+    }
+    for index in singles {
+        results[index] = Some(read_segment_full(istore, &filenames[index]).await?);
+    }
+    for (pack, indices) in packs {
+        let bytes = istore
+            .store
+            .get(&istore.full_path(&pack))
+            .await
+            .map_err(os_err)?
+            .bytes()
+            .await
+            .map_err(os_err)?;
+        for index in indices {
+            let (_, offset, len) = parse_pack_segment_ref(&filenames[index])
+                .ok_or(RabitqError::InvalidPersistence("pack ref disappeared"))?;
+            let start = usize::try_from(offset)
+                .map_err(|_| RabitqError::InvalidPersistence("pack offset overflow"))?;
+            let length = usize::try_from(len)
+                .map_err(|_| RabitqError::InvalidPersistence("pack length overflow"))?;
+            let end = start
+                .checked_add(length)
+                .ok_or(RabitqError::InvalidPersistence("pack range overflow"))?;
+            let segment = bytes.get(start..end).ok_or_else(|| {
+                RabitqError::InvalidPersistence("pack segment range out of bounds")
+            })?;
+            results[index] = Some(decode_segment_bytes(segment)?);
+        }
+    }
+    results
+        .into_iter()
+        .map(|value| {
+            value.ok_or(RabitqError::InvalidPersistence(
+                "segment was not materialized",
+            ))
+        })
+        .collect()
+}
+
 // ---- segment read (centroid only, range request) ----
 
 /// Read only the centroid from a segment file using a byte-range request.
@@ -818,6 +885,113 @@ pub async fn read_segment_centroid(
         *c = f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
     }
     Ok((cluster_id, centroid))
+}
+
+// ---- selector directory (centroid-only) ----
+
+/// Optional selector artifact: all centroids of one shard in one object.
+///
+/// Lazy opening used to read one small centroid range per cluster (nlist
+/// requests per shard). With pack layouts that meant thousands of tiny ranged
+/// GETs on a cold query, latency-bound rather than bandwidth-bound. The
+/// selector object keeps the same data in one contiguous object so a cold
+/// open is one GET instead of thousands.
+pub const SELECTOR_FILENAME: &str = "selector_v1.bin";
+const SELECTOR_MAGIC: [u8; 4] = *b"RBQS";
+const SELECTOR_VERSION: u32 = 1;
+
+/// Serialize `(cluster_id, centroid)` entries for the selector artifact.
+pub fn serialize_selector(entries: &[(u32, Vec<f32>)], padded_dim: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + entries.len() * (4 + padded_dim * 4));
+    out.extend_from_slice(&SELECTOR_MAGIC);
+    out.extend_from_slice(&SELECTOR_VERSION.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(padded_dim as u32).to_le_bytes());
+    for (cluster_id, centroid) in entries {
+        out.extend_from_slice(&cluster_id.to_le_bytes());
+        for value in centroid.iter().take(padded_dim) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        // Defensive: malformed centroid shorter than padded_dim is padded
+        // with zeros rather than producing a truncated selector.
+        for _ in centroid.len().min(padded_dim)..padded_dim {
+            out.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Parse a selector artifact. Returns entries in the serialized order.
+pub fn parse_selector(bytes: &[u8]) -> Result<Vec<(u32, Vec<f32>)>, RabitqError> {
+    if bytes.len() < 16 || bytes[..4] != SELECTOR_MAGIC {
+        return Err(RabitqError::InvalidPersistence("not a selector artifact"));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if version != SELECTOR_VERSION {
+        return Err(RabitqError::InvalidPersistence("unsupported selector version"));
+    }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let padded_dim = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let entry_bytes = 4usize
+        .checked_add(padded_dim.saturating_mul(4))
+        .ok_or(RabitqError::InvalidPersistence("selector entry size overflow"))?;
+    let expected = 16usize
+        .checked_add(count.saturating_mul(entry_bytes))
+        .ok_or(RabitqError::InvalidPersistence("selector size overflow"))?;
+    if bytes.len() < expected {
+        return Err(RabitqError::InvalidPersistence("truncated selector artifact"));
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut offset = 16;
+    for _ in 0..count {
+        let cluster_id = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        offset += 4;
+        let mut centroid = Vec::with_capacity(padded_dim);
+        for _ in 0..padded_dim {
+            centroid.push(f32::from_le_bytes(
+                bytes[offset..offset + 4].try_into().unwrap(),
+            ));
+            offset += 4;
+        }
+        entries.push((cluster_id, centroid));
+    }
+    Ok(entries)
+}
+
+/// Write the selector artifact for this shard (best effort caller decides).
+pub async fn write_selector(
+    istore: &IndexStore,
+    entries: &[(u32, Vec<f32>)],
+    padded_dim: usize,
+) -> Result<(), RabitqError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let bytes = serialize_selector(entries, padded_dim);
+    istore
+        .store
+        .put(&istore.full_path(SELECTOR_FILENAME), bytes.into())
+        .await
+        .map_err(os_err)?;
+    Ok(())
+}
+
+/// Read the optional selector artifact; `None` for old indexes.
+pub async fn read_selector(
+    istore: &IndexStore,
+) -> Result<Option<Vec<(u32, Vec<f32>)>>, RabitqError> {
+    match istore
+        .store
+        .get(&istore.full_path(SELECTOR_FILENAME))
+        .await
+    {
+        Ok(result) => {
+            let bytes = result.bytes().await.map_err(os_err)?;
+            Ok(Some(parse_selector(&bytes)?))
+        }
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(error) => Err(os_err(error)),
+    }
 }
 
 // ---- segment write ----

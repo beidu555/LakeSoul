@@ -675,6 +675,12 @@ impl VectorShardIndexBuilder {
         if let Some(error) = pass2_error.lock().expect("pass2 error lock").take() {
             return Err(RabitqError::Io(error));
         }
+        // Optional one-object selector directory at the canonical prefix, so
+        // lazy shard opening reads all centroids with one GET instead of one
+        // tiny range per cluster. Staged segment objects keep their own
+        // subprefix; the selector lives at the canonical root.
+        let selector_store = IndexStore::new(self.store.clone(), index_prefix.clone());
+        index.write_selector(&selector_store).await?;
         let header = index.index_header();
         for segment in &mut new_segments {
             segment.data_files = self.file_paths.clone();
@@ -755,6 +761,8 @@ impl VectorShardIndexBuilder {
                 warn!("Failed to write index segments: {:?}", e);
                 e
             })?;
+        let selector_store = IndexStore::new(self.store.clone(), index_prefix.clone());
+        index.write_selector(&selector_store).await?;
         // Record the data files this build read, so a later search can tell
         // which active files the commit covers (and exact-scan the rest).
         for segment in &mut new_segments {

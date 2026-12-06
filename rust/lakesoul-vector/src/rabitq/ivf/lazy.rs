@@ -27,7 +27,7 @@ use crate::rabitq::key::IndexKey;
 use crate::rabitq::mutation::MutationState;
 use crate::rabitq::segment::{
     IndexHeader, IndexStore, SegmentEntry, group_by_cluster, read_segment_centroid,
-    read_segment_full,
+    read_segment_full, read_selector,
 };
 
 /// The store guard prevents address reuse while a cached payload is retained.
@@ -140,6 +140,8 @@ pub struct LazyIvfIndex {
     segments: HashMap<u32, Vec<SegmentEntry>>,
     mutation: Option<MutationState>,
     runtime: tokio::runtime::Handle,
+    /// Set once when the first query schedules a background full-shard warm.
+    warm_scheduled: AtomicBool,
 }
 
 impl LazyIvfIndex {
@@ -165,24 +167,40 @@ impl LazyIvfIndex {
         let store_handle = Arc::clone(&store);
         let prefix = index_prefix.to_string();
         let padded_dim = header.padded_dim;
-        let mut centroids: Vec<(u32, Vec<f32>)> = futures::stream::iter(entry_list)
-            .map(|(cid, entry)| {
-                let store_handle = Arc::clone(&store_handle);
-                let prefix = prefix.clone();
-                async move {
-                    let istore = IndexStore::new(store_handle, prefix);
-                    let (_, centroid) = read_segment_centroid(
-                        &istore,
-                        &entry.segment_filename,
-                        padded_dim,
-                    )
-                    .await?;
-                    Ok::<_, RabitqError>((cid, centroid))
-                }
-            })
-            .buffer_unordered(64)
-            .try_collect()
-            .await?;
+        let istore = IndexStore::new(Arc::clone(&store_handle), prefix.clone());
+        // One GET for the whole centroid directory when the index was built
+        // with the optional selector artifact; old indexes fall back to the
+        // per-cluster ranged reads below.
+        let selector = match read_selector(&istore).await {
+            Ok(Some(entries)) if entries.len() == entry_list.len() => Some(entries),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::debug!("selector artifact unavailable ({}), falling back", error);
+                None
+            }
+        };
+        let mut centroids: Vec<(u32, Vec<f32>)> = if let Some(entries) = selector {
+            entries
+        } else {
+            futures::stream::iter(entry_list)
+                .map(|(cid, entry)| {
+                    let store_handle = Arc::clone(&store_handle);
+                    let prefix = prefix.clone();
+                    async move {
+                        let istore = IndexStore::new(store_handle, prefix);
+                        let (_, centroid) = read_segment_centroid(
+                            &istore,
+                            &entry.segment_filename,
+                            padded_dim,
+                        )
+                        .await?;
+                        Ok::<_, RabitqError>((cid, centroid))
+                    }
+                })
+                .buffer_unordered(64)
+                .try_collect()
+                .await?
+        };
         // Async completion order must not change cluster-ID tie breaking.
         centroids.sort_unstable_by_key(|(cid, _)| *cid);
         let cluster_ids = centroids.iter().map(|(cid, _)| *cid).collect();
@@ -203,6 +221,7 @@ impl LazyIvfIndex {
             segments: cluster_map.into_iter().collect(),
             mutation,
             runtime: tokio::runtime::Handle::current(),
+            warm_scheduled: AtomicBool::new(false),
         })
     }
 
@@ -227,6 +246,53 @@ impl LazyIvfIndex {
     /// Resident selector/metadata footprint; payloads use the shared cache.
     pub fn memory_bytes(&self) -> usize {
         self.selector.memory_bytes()
+    }
+
+    /// Schedule a one-time background warm of every cluster in this shard.
+    ///
+    /// Lazy loading keeps the first query small, but a new random query still
+    /// selects different clusters and would otherwise pay one object-store
+    /// round trip per cluster. Warming after the first query lets later
+    /// queries hit the cluster cache; it runs off the query path and is
+    /// bounded by the existing cluster cache budget (entries that do not fit
+    /// are simply evicted).
+    pub fn schedule_warm_all(self: &Arc<Self>) {
+        if self.warm_scheduled.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // Warming the whole shard is only useful when the decoded payloads can
+        // actually remain resident. If the index is larger than the cluster
+        // budget, warming would evict the clusters a repeated query just used;
+        // skip it and keep the demand-driven cache intact.
+        let raw_bytes: u64 = self
+            .segments
+            .values()
+            .flatten()
+            .map(|entry| entry.file_size)
+            .sum();
+        let budget = crate::cache_config::config().cluster_bytes() as u64;
+        if raw_bytes == 0 || raw_bytes.saturating_mul(8) > budget {
+            return;
+        }
+        let shard = Arc::clone(self);
+        self.runtime.spawn(async move {
+            const WARM_CONCURRENCY: usize = 32;
+            let ids = shard.cluster_ids.clone();
+            let _ = futures::stream::iter(ids)
+                .map(|cluster_id| {
+                    let shard = Arc::clone(&shard);
+                    async move {
+                        let mut diagnostics = BatchSearchDiagnostics::default();
+                        shard
+                            .load_cluster(cluster_id, None, &mut diagnostics)
+                            .await
+                            .map(|_| ())
+                    }
+                })
+                .buffer_unordered(WARM_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+        });
     }
 
     fn block_on<F: Future>(&self, future: F) -> F::Output {
@@ -477,6 +543,41 @@ impl BatchClusterSource for LazyIvfIndex {
 
     fn has_vectors(&self) -> bool {
         !self.cluster_ids.is_empty()
+    }
+
+    fn prefetch_clusters(
+        &self,
+        positions: &[usize],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), RabitqError> {
+        // Keep the memory/warm-up bound independent of nprobe: a cold query
+        // loads selected payloads concurrently instead of one network round
+        // trip per cluster in the scan loop.
+        const MAX_PREFETCH_CLUSTERS: usize = 512;
+        const PREFETCH_CONCURRENCY: usize = 128;
+        let mut unique = HashSet::new();
+        let cluster_ids: Vec<u32> = positions
+            .iter()
+            .take(MAX_PREFETCH_CLUSTERS)
+            .filter_map(|position| self.cluster_ids.get(*position).copied())
+            .filter(|cluster_id| unique.insert(*cluster_id))
+            .collect();
+        if cluster_ids.is_empty() {
+            return Ok(());
+        }
+        self.block_on(async move {
+            futures::stream::iter(cluster_ids)
+                .map(|cluster_id| async move {
+                    let mut diagnostics = BatchSearchDiagnostics::default();
+                    self.load_cluster(cluster_id, cancel, &mut diagnostics)
+                        .await
+                        .map(|_| ())
+                })
+                .buffer_unordered(PREFETCH_CONCURRENCY)
+                .try_collect::<Vec<_>>()
+                .await
+                .map(|_| ())
+        })
     }
 
     fn cluster(

@@ -751,6 +751,10 @@ async fn load_lazy_shard(
     {
         Ok(shard) => {
             let shard = Arc::new(shard);
+            // Warm the remaining clusters in the background after the first
+            // lazy open. Random follow-up queries otherwise fetch a fresh set
+            // of probe clusters from object storage every time.
+            shard.schedule_warm_all();
             lazy_shard_put(
                 store,
                 &prefix,
