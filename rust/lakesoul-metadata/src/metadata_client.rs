@@ -604,6 +604,11 @@ fn table_info_from_row(row: &tokio_postgres::Row) -> TableInfo {
         table_namespace: row.get(8),
         domain: row.get(9),
         creator: row.get::<_, Option<String>>(10).unwrap_or_default(),
+        pg_schema: row
+            .get::<_, Option<String>>(11)
+            .filter(|schema| !schema.is_empty())
+            .filter(|schema| schema != crate::PUBLIC_PG_SCHEMA)
+            .unwrap_or_default(),
     }
 }
 
@@ -4137,7 +4142,7 @@ impl MetaDataClient {
             .query_opt(
                 "select table_id, table_name, table_path, table_schema, \
                     table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, \
-                    properties, partitions, table_namespace, domain, creator \
+                    properties, partitions, table_namespace, domain, creator, pg_schema \
              from table_info where table_id = $1",
                 &[&table_id],
             )

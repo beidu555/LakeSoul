@@ -1630,15 +1630,12 @@ async fn rebuild_vector_index_for_table_impl(
         }
     }
     // Advance visibility only after a generation actually became visible.
-    // Use fresh properties so a long build cannot restore stale declarations.
-    if rebuilt > 0
-        && let Some(current_info) = client
-            .get_table_info_by_table_name(table_name, namespace)
-            .await?
-    {
+    // Use the table resolved by id above so custom PostgreSQL schemas cannot
+    // select a same-named table in another schema.
+    if rebuilt > 0 {
         let _ =
-            bump_vector_index_epoch_and_state(client, &current_info, Some(true)).await?;
-        set_vector_index_available(namespace, table_name, true);
+            bump_vector_index_epoch_and_state(client, &table_info, Some(true)).await?;
+        set_vector_index_available(&table_info.table_id, true);
     }
     if !failures.is_empty() {
         return Err(report!(
