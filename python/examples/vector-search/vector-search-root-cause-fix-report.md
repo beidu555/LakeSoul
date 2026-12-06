@@ -67,6 +67,16 @@ ANN（selector + prefetch，nprobe=64，recall@10=0.965）：
 - 冷查询：ANN 3.0 s vs NumPy 冷读 8.84 s，约 **2.9×**；
 - 随机新查询仍慢：10M 索引 1.6 GB，512 MiB L1 无法容纳全部 cluster；每次新查询 probe 256 个 segment，对象存储小请求延迟占主导。
 
+## 3.1 nprobe 与 exact 补充（GloVe，随机查询，系统状态偏慢的最后一轮）
+
+| 配置 | 冷查询 | 热 p50 | 热 p90 | 热 QPS | recall@10 |
+|---|---:|---:|---:|---:|---:|
+| nprobe=64 | 2.11 s | 497.0 ms | 594.5 ms | 1.89 | 0.875 |
+| nprobe=512 | 3.51 s | 732.9 ms | 1145.6 ms | 1.17 | 1.000 |
+| exact rerank | — | 614.2 ms | 2045.4 ms | 0.90 | 1.000 |
+
+说明：这一轮系统状态已明显变慢（同一 nprobe=64 随机查询此前约 255 ms），因此绝对值只用于同一轮内相对比较；nprobe 越大 recall 越高、延迟越高，exact 与 nprobe=512 的 recall 都是 1.000。读取字节没有独立 HTTP 计数：selector 约 4×1.05 MB=4.2 MB；nprobe=64 每次 probe 64×4 个 cluster，量级约 20–25 MB；这些是几何估算，不是实测网络字节。
+
 ## 4. 为什么没有 100–1000×
 
 - GloVe 1M / Deep 10M 对 NumPy 内存矩阵乘来说仍然很小：56 ms / 272 ms；
