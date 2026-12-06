@@ -72,6 +72,16 @@ Cohere 在文档 512m1g 中没有配置行，本次尝试使用扩展配置：`n
 
 结论：**Cohere-10M×768 的索引构建/搜索在本机 6.8 GiB + 10 GiB swap 上无法完成**；原因不是代码逻辑错误，而是内存容量与构建/量化过程的工作集不匹配。未将任何超时/中断数据伪装成成功结果。
 
+### Cohere 16-bucket 补充尝试（仍失败）
+
+为避免 4-bucket 的每 shard 2.5M 行内存峰值，另用 `cohere_bench`（`hash_bucket_num=16`，每 shard 625k 行）做了一次新构建尝试（非文档 bucket 数，仅作为可行性探测）：
+
+- `nlist=256, bits=3`；
+- 运行约 37min，cgroup 内存约 4.7–5.2G、swap 约 2G；
+- 已写出 **7 个 shard 的 14 个对象、约 1.49GB**，随后约 20min 无新对象、CPU 统计停滞，判定为无法在剩余内存/swap 下继续；
+- 已中止并清理部分索引对象与控制面，避免留下半成品；
+- 该尝试不能作为“完成 Cohere”的结果，只证明缩小 bucket 后仍无法在本机完成完整构建。
+
 ## 8. 结论
 
 - GIST、GloVe、Deep 均完成：构建（删除旧索引后重新构建）、single index/exact、batch（部分 DNF）、upsert 两批、rebuild、GC、索引字节与 recall/延迟对比。
